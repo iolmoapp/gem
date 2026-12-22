@@ -1,0 +1,40 @@
+{
+  "name": "@iolmoapp/gem",
+  "version": "1.0.0",
+  "description": "Ultra-fast, zero-dependency native Node.js CLI and OpenAI/Anthropic-compatible local gateway for Google Gemini Web.",
+  "license": "MIT",
+  "author": "Olmo Pallaroni",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iolmoapp/gem.git"
+  },
+  "homepage": "https://github.com/iolmoapp/gem",
+  "bin": {
+    "gem": "./bin/gem.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./cookies": "./src/cookies.mjs",
+    "./protocol": "./src/protocol.mjs",
+    "./transport": "./src/transport.mjs",
+    "./tool-bridge": "./src/tool-bridge.mjs",
+    "./gateway": "./src/gateway.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "gemini",
+    "cli",
+    "openai",
+    "anthropic",
+    "gateway",
+    "webchannel",
+    "antigravitly",
+    "paseo"
+  ]
+}

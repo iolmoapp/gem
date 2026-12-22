@@ -1,0 +1,106 @@
+<p align="center">
+  <img src="assets/icon.png" alt="Gem icon" width="96" height="96" />
+</p>
+
+<h1 align="center">Gem</h1>
+
+<p align="center">
+  <strong>Ultra-fast, zero-dependency native Node.js CLI &amp; OpenAI-compatible gateway for Google Gemini Web.</strong>
+</p>
+
+<p align="center">
+  Built clean-room in pure ESM TypeScript/JavaScript for <a href="https://github.com/iolmoapp/antigravitly">Antigravitly</a> and standalone agentic coding workflows (Codex, Pi, OpenCode).<br />
+  Zero Python · Zero <code>curl</code> subprocesses · Zero npm runtime dependencies · MIT License.
+</p>
+
+<p align="center">
+  <img src="assets/hero.png" alt="Gem CLI &amp; OpenAI Gateway Overview" width="100%" />
+</p>
+
+## Why Gem?
+
+Traditional Gemini Web wrappers spawn Python interpreters and `curl` subprocesses on every turn, stall for 75+ seconds on Pro models in webchannel `chat` mode, and leave dozens of cluttered conversations in your Gemini app history during agentic tool loops.
+
+**Gem** replaces the entire stack with a lean, speed-oriented native Node.js 22+ runtime:
+
+- **9.5× faster `gemini-neon` tool calls (`9.78s` vs `92.7s`):** Empirically tuned BG3 WebChannel v8 routing (`remy` when `/agent` is supported), immediate `STATE_COMPLETE` / `COMPLETED` settlement, and a persistent keepalive TLS pool (`https.Agent`).
+- **39 ms Chromium cookie + WAL extraction:** Uses Node 22's built-in `node:sqlite` (`DatabaseSync`) with an ephemeral `Cookies` + `-wal` + `-shm` copy and cached OS keychain keys—never locks running browsers and captures fresh rotated `__Secure-1PSIDTS` tokens immediately.
+- **Zero leftover Gemini app chats:** Automatically deletes every ephemeral conversation via `GzXR5e` immediately on completion, plus idempotent `3.5s` and `12s` sweeps to catch late-committed Remy sidebar entries.
+- **OpenAI Chat &amp; Responses gateway (`127.0.0.1:18081/v1`):** Exposes `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE + `reasoning_content` + `tool_calls`), and `/v1/responses` (Codex-ready) with a nonce-tagged streaming XML tool bridge and local-host override against Google Drive refusals.
+- **Google 4-tier reasoning alignment:** Maps `low`, `medium`, `high`, and `xhigh` (Extra) directly to native protobuf `x-goog-ext-525001261-bin` headers.
+
+<p align="center">
+  <img src="assets/benchmarks.png" alt="Gem Speed Benchmarks &amp; Architecture" width="100%" />
+</p>
+
+## Installation
+
+### macOS &amp; Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iolmoapp/gem/main/install.sh | bash
+gem --version
+```
+
+> Installs cleanly to `~/.local/share/gem` and `~/.local/bin/gem` without ever touching macOS's `/usr/bin/gem`.
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/iolmoapp/gem/main/install.ps1 | iex
+gem --version
+```
+
+> **Note for Paseo users:** If you install [Antigravitly](https://github.com/iolmoapp/antigravitly), the plugin automatically checks for and installs `gem` from this repository—no manual install needed.
+
+## CLI Usage
+
+```bash
+# Authenticate from your local Chromium browser profile (Chrome, Canary, Brave, Arc, Edge, Vivaldi, Chromium)
+gem login --browser chrome --profile Default --slot 0
+
+# Check gateway or local session health
+gem status
+
+# List models available on your account
+gem models
+
+# Run a fast turn (ephemeral remote chat is auto-deleted after completion)
+gem chat -m gemini-neon -e high "Summarize the OAuth PKCE flow in 3 bullets"
+
+# Start the standalone OpenAI-compatible local gateway
+gem gateway --port 18081 --key your-local-secret
+```
+
+## Library Usage (ESM)
+
+```js
+import {
+  extractChromiumGoogleCookies,
+  syncGeminiSessionState,
+  streamGemTurn,
+} from "@iolmoapp/gem";
+
+const { cookie } = await extractChromiumGoogleCookies("chrome", "Default");
+const state = await syncGeminiSessionState({ cookie, slot: "0" });
+const result = await streamGemTurn({
+  prompt: "Explain WebChannel framing in 2 sentences.",
+  state,
+  cookie,
+  modelId: "gemini-neon",
+  effort: "high",
+  autoDelete: true,
+  awaitDelete: true,
+});
+console.log(result.text);
+```
+
+## Development &amp; Tests
+
+```bash
+npm test
+```
+
+## License
+
+MIT © 2026 [Olmo Pallaroni](https://github.com/iolmoapp). See [LICENSE](LICENSE).
