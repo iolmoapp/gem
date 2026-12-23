@@ -40,6 +40,7 @@ import {
   normalizeEffort,
 } from "../src/tool-bridge.mjs";
 import { streamGemTurn } from "../src/transport.mjs";
+import { runGemTui } from "../src/tui.mjs";
 
 const GEM_HOME = process.env.GEM_HOME?.trim() || join(homedir(), ".gem");
 const PASEO_HOME = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
@@ -106,9 +107,10 @@ Options:
   -v, --version                              Print version
   -h, --help                                 Show this help
 
-Interactive slash commands:
-  /model [name]     /effort <low|medium|high>     /mode <ask|auto|chat>
-  /account [name]   /usage   /thinking [on|off]   /clear   /help   /exit`);
+Interactive slash commands & shortcuts (live autocomplete on / and @):
+  /model [name] (Ctrl+L)   /thinking <low|med|high> (Shift+Tab)   /mode <ask|auto|chat>
+  /account [name]   /usage   /new   /copy (Ctrl+X)   /thoughts (Ctrl+T)   /hotkeys   /exit
+  !<cmd> run shell + attach output   !!<cmd> run shell locally   @<file> fuzzy file picker`);
 }
 
 function loadStandaloneSession() {
@@ -335,13 +337,12 @@ function formatResetRelative(iso) {
   return `resets in ${Math.max(1, m)}m`;
 }
 
-async function printUsageForAccount(acc, asJson = false) {
+async function fetchUsageForAccount(acc) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20_000);
-  let usage;
   try {
     try {
-      usage = await fetchGeminiWebUsage({
+      return await fetchGeminiWebUsage({
         cookie: acc.cookie,
         slot: acc.state?.authuser || "0",
         signal: ctrl.signal,
@@ -349,7 +350,7 @@ async function printUsageForAccount(acc, asJson = false) {
     } catch {
       const recovered = await recoverAccountSession(acc);
       if (!recovered) throw new Error("Gemini Web session expired. Run `gem login` or reconnect in Antigravitly.");
-      usage = await fetchGeminiWebUsage({
+      return await fetchGeminiWebUsage({
         cookie: recovered.cookie,
         slot: recovered.state?.authuser || "0",
         signal: ctrl.signal,
@@ -358,6 +359,10 @@ async function printUsageForAccount(acc, asJson = false) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function printUsageForAccount(acc, asJson = false) {
+  const usage = await fetchUsageForAccount(acc);
 
   if (asJson) {
     console.log(JSON.stringify({ account: `${acc.label} (${acc.email})`, ...usage }, null, 2));
@@ -374,7 +379,7 @@ async function printUsageForAccount(acc, asJson = false) {
   }
 }
 
-async function runSelfUpdate() {
+async function runSelfUpdate({ silent = false } = {}) {
   const repo = process.env.GEM_REPO?.trim() || "iolmoapp/gem";
   const ref = process.env.GEM_REF?.trim() || "main";
   const installDir =
@@ -480,19 +485,31 @@ async function runSelfUpdate() {
       // Keep fallback version.
     }
 
-    if (nextVersion === prevVersion) {
-      console.log(`gem ${nextVersion} is already up to date.`);
-    } else {
-      console.log(`Updated gem ${prevVersion} -> ${nextVersion}`);
-    }
-    return 0;
+    const msg =
+      nextVersion === prevVersion
+        ? `gem ${nextVersion} is already up to date.`
+        : `Updated gem ${prevVersion} -> ${nextVersion}`;
+    if (!silent) console.log(msg);
+    return { code: 0, message: msg };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
 async function executeAgentTurn(session, userPrompt, opts) {
-  const { cwd, mode, showThinking, quiet, signal, confirmTool } = opts;
+  const {
+    cwd,
+    mode,
+    showThinking,
+    quiet,
+    signal,
+    confirmTool,
+    onThought,
+    onText,
+    onRoundDone,
+    onToolStart,
+    onToolDone,
+  } = opts;
   const toolsEnabled = mode === "ask" || mode === "auto";
   const allowedToolNames = new Set(LOCAL_TOOL_DEFINITIONS.map((t) => t.name));
   const maxRounds = toolsEnabled ? MAX_TOOL_ROUNDS : 1;
@@ -559,6 +576,7 @@ async function executeAgentTurn(session, userPrompt, opts) {
         awaitDelete: opts.awaitDelete,
         signal,
         onThought(fullThoughts) {
+          if (onThought) onThought(fullThoughts);
           if (!showThinking || quiet || !fullThoughts) return;
           if (fullThoughts.length <= printedThoughtsLen) return;
           const delta = fullThoughts.slice(printedThoughtsLen);
@@ -581,6 +599,7 @@ async function executeAgentTurn(session, userPrompt, opts) {
             const parsed = parser.feed(chunk);
             if (parsed.textDelta) {
               roundProse += parsed.textDelta;
+              if (onText) onText(roundProse);
               if (!quiet) process.stdout.write(parsed.textDelta);
             }
             if (parsed.toolCalls.length > 0) roundCalls.push(...parsed.toolCalls);
@@ -588,6 +607,7 @@ async function executeAgentTurn(session, userPrompt, opts) {
             const chunk = accumulated.length >= streamedLen ? accumulated.slice(streamedLen) : accumulated;
             streamedLen = accumulated.length;
             roundProse = accumulated;
+            if (onText) onText(roundProse);
             if (!quiet && chunk) process.stdout.write(chunk);
           }
         },
@@ -639,6 +659,9 @@ async function executeAgentTurn(session, userPrompt, opts) {
 
     if (result.thoughts) allThoughts += (allThoughts ? "\n\n" : "") + result.thoughts;
     if (result.modelDisplay) lastModelDisplay = result.modelDisplay;
+    if (onRoundDone) {
+      onRoundDone({ roundProse, roundThoughts: result.thoughts || "" });
+    }
     if (roundProse.trim()) {
       finalText += (finalText ? "\n\n" : "") + roundProse.trim();
     }
@@ -669,6 +692,9 @@ async function executeAgentTurn(session, userPrompt, opts) {
           session.mode = "auto";
         } else if (decision !== "allow") {
           if (!quiet) process.stderr.write(`${c.yellow}  denied by user${c.reset}\n`);
+          if (onToolDone) {
+            onToolDone({ name: tc.name, summary, ok: false, denied: true, output: "Permission denied by user." });
+          }
           turnToolSteps.push(
             `[Assistant called tool ${tc.name}]: ${tc.argumentsJson}\n[Tool Output ${tc.name}]: Permission denied by user.`,
           );
@@ -676,7 +702,13 @@ async function executeAgentTurn(session, userPrompt, opts) {
         }
       }
 
+      if (onToolStart) onToolStart({ name: tc.name, summary });
+      const toolStartMs = Date.now();
       const toolRes = await executeLocalTool(tc.name, argsObj, cwd, signal);
+      const durationMs = Date.now() - toolStartMs;
+      if (onToolDone) {
+        onToolDone({ name: tc.name, summary, ok: toolRes.ok, output: toolRes.output, durationMs });
+      }
       if (!quiet && !toolRes.ok) {
         process.stderr.write(`${c.red}  ${toolRes.output.split("\n")[0]}${c.reset}\n`);
       }
@@ -933,8 +965,8 @@ function getSubFlag(argsList, flag, fallback = "") {
 
 if (subcommand === "update") {
   try {
-    const code = await runSelfUpdate();
-    process.exit(code);
+    const res = await runSelfUpdate();
+    process.exit(res.code);
   } catch (err) {
     console.error(`gem update failed: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
@@ -1142,7 +1174,9 @@ if (!account) {
 }
 
 const availableModels = resolveModelList(account);
-const resolvedModel = model || availableModels[0]?.id || "gemini-neon";
+const defaultModel =
+  availableModels.find((m) => m.id === "gemini-neon") ?? availableModels[0];
+const resolvedModel = model || defaultModel?.id || "gemini-neon";
 
 const session = {
   account,
@@ -1194,5 +1228,20 @@ if (printMode || (!forceInteractive && !process.stdin.isTTY)) {
   }
 }
 
-// Interactive REPL (`gem` or `gem "initial prompt"` or `gem -i "prompt"`).
-await runInteractiveRepl(session, initialPrompt);
+// Interactive Pi-style TUI (`gem` or `gem "initial prompt"` or `gem -i "prompt"`).
+if (process.stdin.isTTY && process.stdout.isTTY) {
+  await runGemTui({
+    version: GEM_VERSION,
+    session,
+    cwd: process.cwd(),
+    initialPrompt,
+    resolveModelList,
+    listAllAccounts,
+    resolveActiveAccount,
+    fetchUsage: fetchUsageForAccount,
+    runSelfUpdate: async () => (await runSelfUpdate({ silent: true })).message,
+    executeTurn: executeAgentTurn,
+  });
+} else {
+  await runInteractiveRepl(session, initialPrompt);
+}

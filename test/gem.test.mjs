@@ -12,7 +12,17 @@ import {
   normalizeEffort,
 } from "../src/tool-bridge.mjs";
 import { executeLocalTool } from "../src/local-tools.mjs";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { parseTerminalInput } from "../src/tui.mjs";
+import {
+  computeAutocomplete,
+  filterSlashCommands,
+  layoutEditorLines,
+  renderInteractiveBottom,
+  renderMarkdown,
+  stripAnsi,
+  visibleWidth,
+} from "../src/tui-render.mjs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractGemFrameSnapshot, parseWebChannelFrames, resolveOptimalGemFeatureMode } from "../src/transport.mjs";
@@ -144,5 +154,114 @@ test("local tools read, edit, write, list, and search cleanly", async () => {
     assert.equal(readFileSync(file, "utf8"), "alpha\ngamma\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TUI live slash, argument, and @file autocomplete filters accurately", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gem-tui-ac-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), "{}\n");
+    writeFileSync(join(dir, "src", "app.mjs"), "// hi\n");
+
+    const ctx = {
+      cwd: dir,
+      models: [
+        { id: "gemini-neon", title: "Neon" },
+        { id: "gemini-helium", title: "Helium" },
+      ],
+      accounts: [{ id: "a1", label: "iolmoapp", email: "iolmoapp@gmail.com", source: "antigravitly" }],
+      currentModel: "gemini-neon",
+      currentEffort: "high",
+      currentMode: "ask",
+      currentAccountId: "a1",
+    };
+
+    // Typing "/" shows top slash suggestions immediately
+    const rootSlash = computeAutocomplete("/", 1, ctx);
+    assert.equal(rootSlash?.kind, "slash");
+    assert.ok(rootSlash.items.some((i) => i.id === "model"));
+    assert.ok(rootSlash.items.some((i) => i.id === "thinking"));
+
+    // Typing "/mo" prioritizes /model and /mode
+    const filtered = filterSlashCommands("mo");
+    assert.equal(filtered[0]?.name, "mode");
+    assert.ok(filtered.some((c) => c.name === "model"));
+
+    // Typing "/model " suggests live models
+    const argModel = computeAutocomplete("/model ", 7, ctx);
+    assert.equal(argModel?.kind, "slash-arg");
+    assert.equal(argModel.items.length, 2);
+    assert.equal(argModel.items[0].id, "gemini-neon");
+
+    // Typing "/thinking " suggests only low, medium, high
+    const argThink = computeAutocomplete("/thinking ", 10, ctx);
+    assert.deepEqual(
+      argThink?.items.map((i) => i.id),
+      ["low", "medium", "high"],
+    );
+
+    // Typing "@app" finds src/app.mjs
+    const fileAc = computeAutocomplete("inspect @app", 12, ctx);
+    assert.equal(fileAc?.kind, "file");
+    assert.equal(fileAc.items[0]?.id, "src/app.mjs");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TUI input parser handles Shift+Tab, CSI-u Shift+Enter, arrows, Ctrl shortcuts, and bracketed paste", () => {
+  const pasteState = { active: false, buffer: "" };
+  const evs = parseTerminalInput("\x1b[Z\x1b[13;2u\x0c\x1b[A\x1b[200~line1\r\nline2\x1b[201~", pasteState);
+  assert.deepEqual(
+    evs.map((e) => (e.type === "key" ? e.name : `${e.type}:${e.text}`)),
+    ["shift-tab", "newline", "ctrl-l", "up", "paste:line1\nline2"],
+  );
+});
+
+test("TUI editor layout, markdown renderer, and bottom viewport keep every line within terminal width", () => {
+  const layout = layoutEditorLines("hello\nworld 1234567890", 12, 10);
+  assert.equal(layout.cursorRow, 1);
+  assert.equal(layout.cursorCol, 6);
+
+  const md = renderMarkdown("# Title\n\n- **Bold** item with `code`\n\n```js\nconst x = 1;\n```", 64);
+  const plainMd = md.map(stripAnsi).join("\n");
+  assert.ok(plainMd.includes("Title"));
+  assert.ok(plainMd.includes("• Bold item with code"));
+  assert.ok(plainMd.includes("┌─ js"));
+
+  const frame = renderInteractiveBottom(
+    {
+      cwd: "/tmp",
+      gitBranch: "main",
+      account: { label: "iolmoapp", email: "iolmoapp@gmail.com" },
+      model: "gemini-neon",
+      effort: "high",
+      mode: "ask",
+      historyCount: 2,
+      historyChars: 1900,
+      quota5hLeftPct: 95,
+      input: "/",
+      cursor: 1,
+      autocomplete: computeAutocomplete("/", 1, {
+        cwd: "/tmp",
+        models: [],
+        accounts: [],
+        currentModel: "gemini-neon",
+        currentEffort: "high",
+        currentMode: "ask",
+      }),
+      autocompleteIndex: 0,
+      picker: null,
+      busy: false,
+      notice: null,
+    },
+    72,
+  );
+  assert.ok(frame.cursorRow >= 0);
+  assert.ok(frame.lines.some((l) => stripAnsi(l).includes("/model")));
+  assert.ok(frame.lines.some((l) => stripAnsi(l).includes("gemini-neon • high")));
+  for (const line of frame.lines) {
+    assert.ok(visibleWidth(line) <= 72, `Line exceeded width 72: ${visibleWidth(line)} -> ${stripAnsi(line)}`);
   }
 });
