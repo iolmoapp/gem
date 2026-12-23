@@ -1,6 +1,6 @@
 {
   "name": "@iolmoapp/gem",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Ultra-fast, zero-dependency native Node.js CLI and OpenAI/Anthropic-compatible local gateway for Google Gemini Web.",
   "license": "MIT",
   "author": "Olmo Pallaroni",

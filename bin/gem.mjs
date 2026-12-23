@@ -19,7 +19,11 @@ import http from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import readline from "node:readline";
-import { extractChromiumGoogleCookies } from "../src/cookies.mjs";
+import {
+  discoverInstalledChromiumProfiles,
+  extractChromiumGoogleCookies,
+  extractCookieHeaderFromInput,
+} from "../src/cookies.mjs";
 import { createGemGatewayServer, GEM_VERSION } from "../src/gateway.mjs";
 import {
   executeLocalTool,
@@ -79,13 +83,14 @@ function printHelp() {
   console.log(`gem ${GEM_VERSION} — Interactive Gemini Web coding agent CLI & OpenAI Gateway (MIT)
 
 Usage:
-  gem [options] [prompt]                     Start interactive coding agent session (like agy)
+  gem [options] [prompt]                     Start interactive coding agent session (like agy / pi)
   gem -p, --print [options] <prompt>         Run a single prompt non-interactively and exit
-  gem login [--browser chrome] [--profile Default] [--slot 0]
+  gem login [--browser <name>] [--profile <dir>] [--slot 0]
+  gem login --cookie "<cookie-or-curl>" [--slot 0]
   gem login --status                         Show active signed-in account
-  gem logout                                 Clear local ~/.gem credentials
+  gem logout [account|--all]                 Clear saved local ~/.gem credentials
   gem status                                 Show gateway and account health
-  gem accounts                               List available Google accounts (~/.gem + Paseo Antigravitly)
+  gem accounts [--default <label|email>]     List or set default Google account
   gem models                                 List available Gemini models
   gem usage [--json]                         Show live 5-hour and weekly Gemini quota limits
   gem chat [-m <model>] [-e <effort>] <prompt>
@@ -113,28 +118,198 @@ Interactive slash commands & shortcuts (live autocomplete on / and @):
   !<cmd> run shell + attach output   !!<cmd> run shell locally   @<file> fuzzy file picker`);
 }
 
-function loadStandaloneSession() {
-  const cookiePath = join(GEM_HOME, "cookie.txt");
-  const statePath = join(GEM_HOME, "session_state.json");
-  if (!existsSync(cookiePath) || !existsSync(statePath)) return null;
+const GEM_ACCOUNTS_DIR = join(GEM_HOME, "accounts");
+const GEM_CONFIG_PATH = join(GEM_HOME, "config.json");
+
+function sanitizeAccountSlug(email) {
+  return String(email || "account")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "") || "account";
+}
+
+function readGemConfig() {
   try {
-    const cookie = readFileSync(cookiePath, "utf8").trim();
-    const state = JSON.parse(readFileSync(statePath, "utf8"));
-    if (!cookie || !state?.email) return null;
-    return {
-      id: "gem-local",
-      label: state.email.split("@")[0] || "local",
-      email: state.email,
-      source: "gem",
-      isDefault: true,
+    return JSON.parse(readFileSync(GEM_CONFIG_PATH, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeGemConfig(patch) {
+  const next = { ...readGemConfig(), ...patch };
+  mkdirSync(GEM_HOME, { recursive: true, mode: 0o700 });
+  writeFileSync(GEM_CONFIG_PATH, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  return next;
+}
+
+function saveStandaloneAccount({ cookie, state, cookieSource, makeDefault = true }) {
+  const email = String(state?.email || "").trim().toLowerCase();
+  const slug = sanitizeAccountSlug(email || `slot-${state?.authuser || "0"}`);
+  const dir = join(GEM_ACCOUNTS_DIR, slug);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const cookiePath = join(dir, "cookie.txt");
+  const statePath = join(dir, "session_state.json");
+  const enrichedState = {
+    ...state,
+    ...(cookieSource ? { cookie_source: cookieSource } : {}),
+  };
+  writeFileSync(cookiePath, `${cookie}\n`, { mode: 0o600 });
+  writeFileSync(statePath, `${JSON.stringify(enrichedState, null, 2)}\n`, { mode: 0o600 });
+
+  // Also mirror into legacy ~/.gem/cookie.txt & session_state.json when default for backward compatibility.
+  if (makeDefault) {
+    mkdirSync(GEM_HOME, { recursive: true, mode: 0o700 });
+    writeFileSync(join(GEM_HOME, "cookie.txt"), `${cookie}\n`, { mode: 0o600 });
+    writeFileSync(join(GEM_HOME, "session_state.json"), `${JSON.stringify(enrichedState, null, 2)}\n`, { mode: 0o600 });
+    writeGemConfig({ defaultAccountId: `gem:${slug}` });
+  }
+
+  return {
+    id: `gem:${slug}`,
+    label: (email.split("@")[0] || slug),
+    email,
+    source: "gem",
+    connected: true,
+    isDefault: makeDefault,
+    cookie,
+    state: enrichedState,
+    cookiePath,
+    statePath,
+    browserSource: cookieSource?.browser ? cookieSource : null,
+  };
+}
+
+function loadStandaloneAccounts() {
+  const cfg = readGemConfig();
+  const defaultId = typeof cfg.defaultAccountId === "string" ? cfg.defaultAccountId : "";
+  const out = [];
+  const seenEmails = new Set();
+
+  if (existsSync(GEM_ACCOUNTS_DIR)) {
+    let dirs = [];
+    try {
+      dirs = readdirSync(GEM_ACCOUNTS_DIR);
+    } catch {
+      dirs = [];
+    }
+    for (const dir of dirs) {
+      const cookiePath = join(GEM_ACCOUNTS_DIR, dir, "cookie.txt");
+      const statePath = join(GEM_ACCOUNTS_DIR, dir, "session_state.json");
+      if (!existsSync(cookiePath) || !existsSync(statePath)) continue;
+      try {
+        const cookie = readFileSync(cookiePath, "utf8").trim();
+        const state = JSON.parse(readFileSync(statePath, "utf8"));
+        if (!cookie || !state?.email) continue;
+        const email = String(state.email).trim();
+        const id = `gem:${dir}`;
+        seenEmails.add(email.toLowerCase());
+        out.push({
+          id,
+          label: email.split("@")[0] || dir,
+          email,
+          source: "gem",
+          connected: true,
+          isDefault: id === defaultId,
+          cookie,
+          state,
+          cookiePath,
+          statePath,
+          browserSource: state?.cookie_source?.browser ? state.cookie_source : null,
+        });
+      } catch {
+        // Skip corrupt account folder.
+      }
+    }
+  }
+
+  // Backward-compatible legacy ~/.gem/cookie.txt + session_state.json
+  const legacyCookiePath = join(GEM_HOME, "cookie.txt");
+  const legacyStatePath = join(GEM_HOME, "session_state.json");
+  if (existsSync(legacyCookiePath) && existsSync(legacyStatePath)) {
+    try {
+      const cookie = readFileSync(legacyCookiePath, "utf8").trim();
+      const state = JSON.parse(readFileSync(legacyStatePath, "utf8"));
+      if (cookie && state?.email && !seenEmails.has(String(state.email).toLowerCase())) {
+        out.push({
+          id: "gem-local",
+          label: String(state.email).split("@")[0] || "local",
+          email: String(state.email),
+          source: "gem",
+          connected: true,
+          isDefault: out.length === 0 || defaultId === "gem-local",
+          cookie,
+          state,
+          cookiePath: legacyCookiePath,
+          statePath: legacyStatePath,
+          browserSource: state?.cookie_source?.browser ? state.cookie_source : null,
+        });
+      }
+    } catch {
+      // Ignore corrupt legacy files.
+    }
+  }
+
+  if (out.length > 0 && !out.some((a) => a.isDefault)) {
+    out[0].isDefault = true;
+  }
+  out.sort((a, b) => (a.isDefault !== b.isDefault ? (a.isDefault ? -1 : 1) : a.label.localeCompare(b.label)));
+  return out;
+}
+
+async function performStandaloneLogin({ browser = "", profile = "", slot = "0", cookieInput = "" } = {}) {
+  if (cookieInput) {
+    const cookie = extractCookieHeaderFromInput(cookieInput);
+    if (!cookie) {
+      throw new Error("Empty cookie input. Pass a Cookie header or Copy as cURL snippet from gemini.google.com.");
+    }
+    const state = await syncGeminiSessionState({ cookie, slot });
+    return saveStandaloneAccount({ cookie, state, cookieSource: { kind: "cookie", slot }, makeDefault: true });
+  }
+
+  if (browser) {
+    const resolvedProfile = profile || "Default";
+    const { cookie } = await extractChromiumGoogleCookies(browser, resolvedProfile);
+    const state = await syncGeminiSessionState({ cookie, slot });
+    return saveStandaloneAccount({
       cookie,
       state,
-      cookiePath,
-      statePath,
-    };
-  } catch {
-    return null;
+      cookieSource: { browser, profile: resolvedProfile, slot },
+      makeDefault: true,
+    });
   }
+
+  // Auto-discover installed Chromium browsers & profiles (macOS / Linux) for zero-config standalone login.
+  const candidates = await discoverInstalledChromiumProfiles();
+  if (candidates.length === 0) {
+    throw new Error(
+      process.platform === "win32"
+        ? "On Windows, pass your Gemini cookies via: gem login --cookie \"<Copy as cURL or Cookie header from gemini.google.com>\""
+        : "No Chromium browser profiles detected. Pass --browser <chrome|arc|brave|edge> or --cookie \"<Cookie header>\".",
+    );
+  }
+
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      const { cookie } = await extractChromiumGoogleCookies(cand.browser, cand.profileDir);
+      const state = await syncGeminiSessionState({ cookie, slot });
+      if (state?.email) {
+        return saveStandaloneAccount({
+          cookie,
+          state,
+          cookieSource: { browser: cand.browser, profile: cand.profileDir, slot },
+          makeDefault: true,
+        });
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `Could not find an active gemini.google.com login in detected browsers (${candidates.map((c) => `${c.browser}/${c.profileDir}`).slice(0, 4).join(", ")}). Sign in at https://gemini.google.com or run: gem login --cookie "<Cookie header>"${lastErr ? ` (${lastErr.message})` : ""}`,
+  );
 }
 
 function loadAntigravitlyAccounts() {
@@ -195,23 +370,26 @@ function loadAntigravitlyAccounts() {
 }
 
 function listAllAccounts() {
-  const local = loadStandaloneSession();
+  const standalone = loadStandaloneAccounts();
   const paseo = loadAntigravitlyAccounts();
   const combined = [];
   const seenEmails = new Set();
 
+  // Standalone ~/.gem accounts work anywhere without Paseo; Paseo Antigravitly accounts merge in seamlessly if present.
+  for (const acc of standalone) {
+    const key = acc.email.toLowerCase();
+    if (key && seenEmails.has(key)) continue;
+    if (key) seenEmails.add(key);
+    combined.push(acc);
+  }
   for (const acc of paseo) {
     const key = acc.email.toLowerCase();
     if (key && seenEmails.has(key)) continue;
     if (key) seenEmails.add(key);
     combined.push(acc);
   }
-  if (local) {
-    const key = local.email.toLowerCase();
-    if (!key || !seenEmails.has(key)) {
-      combined.push(local);
-    }
-  }
+  const hasExplicitDefault = combined.some((a) => a.isDefault);
+  if (!hasExplicitDefault && combined.length > 0) combined[0].isDefault = true;
   return combined;
 }
 
@@ -349,7 +527,7 @@ async function fetchUsageForAccount(acc) {
       });
     } catch {
       const recovered = await recoverAccountSession(acc);
-      if (!recovered) throw new Error("Gemini Web session expired. Run `gem login` or reconnect in Antigravitly.");
+      if (!recovered) throw new Error("Gemini Web session expired. Run `gem login` to refresh your session.");
       return await fetchGeminiWebUsage({
         cookie: recovered.cookie,
         slot: recovered.state?.authuser || "0",
@@ -978,39 +1156,69 @@ if (subcommand === "login") {
   if (subArgs.includes("--status")) {
     const acc = resolveActiveAccount(getSubFlag(subArgs, "--account", ""));
     if (!acc) {
-      console.error("Not signed in. Run `gem login` or connect an account in Paseo Antigravitly.");
+      console.error("Not signed in. Run `gem login` to sign in from your browser or `gem login --cookie \"...\"`.");
       process.exit(1);
     }
     console.log(`Signed in as ${acc.email} (${acc.label}, source: ${acc.source}).`);
     process.exit(0);
   }
-  const browser = getSubFlag(subArgs, "--browser", "chrome");
-  const profile = getSubFlag(subArgs, "--profile", "Default");
+  const browser = getSubFlag(subArgs, "--browser", "");
+  const profile = getSubFlag(subArgs, "--profile", "");
   const slot = getSubFlag(subArgs, "--slot", "0");
-  const { cookie } = await extractChromiumGoogleCookies(browser, profile);
-  const state = await syncGeminiSessionState({ cookie, slot });
-  mkdirSync(GEM_HOME, { recursive: true, mode: 0o700 });
-  writeFileSync(join(GEM_HOME, "cookie.txt"), `${cookie}\n`, { mode: 0o600 });
-  writeFileSync(
-    join(GEM_HOME, "session_state.json"),
-    `${JSON.stringify({ ...state, cookie_source: { browser, profile, slot } }, null, 2)}\n`,
-    { mode: 0o600 },
-  );
-  console.log(`Logged in as ${state.email} (slot u/${state.authuser}, ${state.available_models.length} models).`);
-  process.exit(0);
+  let cookieInput = getSubFlag(subArgs, "--cookie", "") || getSubFlag(subArgs, "--curl", "");
+  if (!cookieInput && (subArgs.includes("--cookie-stdin") || (!process.stdin.isTTY && !browser))) {
+    cookieInput = await readPipedStdin();
+  }
+  try {
+    const acc = await performStandaloneLogin({ browser, profile, slot, cookieInput });
+    console.log(
+      `Signed in as ${acc.email} (slot u/${acc.state.authuser}, ${acc.state.available_models.length} models, saved to ~/.gem).`,
+    );
+    process.exit(0);
+  } catch (err) {
+    console.error(`gem login failed: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }
 
 if (subcommand === "logout") {
-  rmSync(join(GEM_HOME, "cookie.txt"), { force: true });
-  rmSync(join(GEM_HOME, "session_state.json"), { force: true });
-  console.log("Cleared local ~/.gem session credentials.");
+  const subArgs = rawArgs.slice(1);
+  const target = subArgs.find((a) => !a.startsWith("-")) || "";
+  if (subArgs.includes("--all") || !target) {
+    rmSync(join(GEM_HOME, "cookie.txt"), { force: true });
+    rmSync(join(GEM_HOME, "session_state.json"), { force: true });
+    rmSync(GEM_ACCOUNTS_DIR, { recursive: true, force: true });
+    rmSync(GEM_CONFIG_PATH, { force: true });
+    console.log("Cleared all local ~/.gem session credentials.");
+    process.exit(0);
+  }
+  const slug = sanitizeAccountSlug(target);
+  const accDir = join(GEM_ACCOUNTS_DIR, slug);
+  if (existsSync(accDir)) {
+    rmSync(accDir, { recursive: true, force: true });
+    console.log(`Removed local ~/.gem account "${target}".`);
+  } else {
+    console.log(`No local ~/.gem account matched "${target}".`);
+  }
   process.exit(0);
 }
 
 if (subcommand === "accounts") {
+  const subArgs = rawArgs.slice(1);
+  const setDef = getSubFlag(subArgs, "--default", "");
+  if (setDef) {
+    const match = resolveActiveAccount(setDef);
+    if (!match) {
+      console.error(`No account matched "${setDef}".`);
+      process.exit(1);
+    }
+    writeGemConfig({ defaultAccountId: match.id });
+    console.log(`Default account set to ${match.label} (${match.email}).`);
+    process.exit(0);
+  }
   const all = listAllAccounts();
   if (all.length === 0) {
-    console.error("No Google accounts found. Run `gem login` or connect an account in Paseo Antigravitly.");
+    console.error("No Google accounts found. Run `gem login` to sign in.");
     process.exit(1);
   }
   for (const a of all) {
@@ -1165,10 +1373,23 @@ for (let i = 0; i < parseList.length; i++) {
   }
 }
 
-const account = resolveActiveAccount(accountSelector);
+let account = resolveActiveAccount(accountSelector);
+if (!account && process.stdin.isTTY && process.stdout.isTTY && !printMode) {
+  // Standalone zero-config onboarding: auto-detect an active Gemini browser session on first launch!
+  process.stderr.write(`${c.cyan}✦ gem${c.reset} ${c.dim}No saved account yet — checking local browsers for an active Gemini session…${c.reset}\n`);
+  try {
+    account = await performStandaloneLogin();
+    process.stderr.write(`${c.green}✓${c.reset} Signed in as ${c.bold}${account.email}${c.reset} (saved to ~/.gem)\n`);
+  } catch (err) {
+    console.error(
+      `\nNo signed-in Google account found.\n  • Sign in to https://gemini.google.com in Chrome, Arc, Brave, or Edge and run: ${c.bold}gem login${c.reset}\n  • Or import cookies directly (Windows / Firefox / Safari / headless): ${c.bold}gem login --cookie "<Cookie header or Copy as cURL>"${c.reset}\n`,
+    );
+    process.exit(1);
+  }
+}
 if (!account) {
   console.error(
-    "No signed-in Google account found.\nRun `gem login` (extracts cookies from Chrome) or connect an account in Paseo Antigravitly.",
+    "No signed-in Google account found.\nRun `gem login` (auto-detects Chrome/Arc/Brave/Edge) or `gem login --cookie \"<Cookie header or Copy as cURL>\"`.",
   );
   process.exit(1);
 }
@@ -1238,6 +1459,16 @@ if (process.stdin.isTTY && process.stdout.isTTY) {
     resolveModelList,
     listAllAccounts,
     resolveActiveAccount,
+    loginAccount: async (browserArg) => performStandaloneLogin({ browser: browserArg || "" }),
+    logoutAccount: (activeAcc) => {
+      if (activeAcc?.source === "gem" && activeAcc.cookiePath) {
+        const slug = sanitizeAccountSlug(activeAcc.email || activeAcc.label);
+        rmSync(join(GEM_ACCOUNTS_DIR, slug), { recursive: true, force: true });
+      }
+      rmSync(join(GEM_HOME, "cookie.txt"), { force: true });
+      rmSync(join(GEM_HOME, "session_state.json"), { force: true });
+      return "Cleared local ~/.gem credentials.";
+    },
     fetchUsage: fetchUsageForAccount,
     runSelfUpdate: async () => (await runSelfUpdate({ silent: true })).message,
     executeTurn: executeAgentTurn,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createHash } from "node:crypto";
 import test from "node:test";
-import { decryptChromiumCookieValue } from "../src/cookies.mjs";
+import { decryptChromiumCookieValue, extractCookieHeaderFromInput } from "../src/cookies.mjs";
 import {
   compileOpenAiChatRequest,
   compileOpenAiResponsesRequest,
@@ -16,6 +16,7 @@ import { parseTerminalInput } from "../src/tui.mjs";
 import {
   computeAutocomplete,
   filterSlashCommands,
+  gemLogoLines,
   layoutEditorLines,
   renderInteractiveBottom,
   renderMarkdown,
@@ -264,4 +265,16 @@ test("TUI editor layout, markdown renderer, and bottom viewport keep every line 
   for (const line of frame.lines) {
     assert.ok(visibleWidth(line) <= 72, `Line exceeded width 72: ${visibleWidth(line)} -> ${stripAnsi(line)}`);
   }
+
+  // Verify Antigravity-style Gemini pixel logo renders cleanly and cookie extractor parses cURL & raw headers
+  const logo = gemLogoLines();
+  assert.ok(logo.length >= 1);
+  assert.equal(
+    extractCookieHeaderFromInput("curl 'https://gemini.google.com/' -H 'Cookie: __Secure-1PSID=abc; SAPISID=xyz'"),
+    "__Secure-1PSID=abc; SAPISID=xyz",
+  );
+  assert.equal(
+    extractCookieHeaderFromInput("Cookie: __Secure-1PSID=foo; SAPISID=bar"),
+    "__Secure-1PSID=foo; SAPISID=bar",
+  );
 });

@@ -5,11 +5,11 @@
 <h1 align="center">Gem</h1>
 
 <p align="center">
-  <strong>Ultra-fast, zero-dependency native Node.js CLI &amp; OpenAI-compatible gateway for Google Gemini Web.</strong>
+  <strong>Standalone interactive Gemini coding agent CLI &amp; OpenAI-compatible local gateway — zero dependencies.</strong>
 </p>
 
 <p align="center">
-  Built clean-room in pure ESM TypeScript/JavaScript for <a href="https://github.com/iolmoapp/antigravitly">Antigravitly</a> and standalone agentic coding workflows (Codex, Pi, OpenCode).<br />
+  Works 100% standalone on macOS, Linux, and Windows (no Paseo or external runtime required) — and pairs seamlessly with <a href="https://github.com/iolmoapp/antigravitly">Antigravitly</a>, Codex, Pi, and OpenCode.<br />
   Zero Python · Zero <code>curl</code> subprocesses · Zero npm runtime dependencies · MIT License.
 </p>
 
@@ -52,23 +52,26 @@ irm https://raw.githubusercontent.com/iolmoapp/gem/main/install.ps1 | iex
 gem --version
 ```
 
-> **Note for Paseo users:** If you install [Antigravitly](https://github.com/iolmoapp/antigravitly), the plugin automatically checks for and installs `gem` from this repository—no manual install needed.
+> **Standalone &amp; zero-config:** Works completely standalone in any terminal — on first launch `gem` automatically detects an active Gemini session in Chrome, Arc, Brave, Edge, Chromium, or Vivaldi (or run `gem login --cookie "<Copy as cURL>"` on Windows/Firefox/Safari/headless). If you also use [Antigravitly](https://github.com/iolmoapp/antigravitly) in Paseo, `gem` automatically shares its connected Google accounts too.
 
 ## CLI Usage
 
 ```bash
-# Launch the interactive Gemini coding agent in the current directory (like agy)
+# Launch the interactive Gemini coding agent in the current directory (auto-detects browser login on first run)
 gem
+
+# Authenticate standalone (auto-detects installed Chromium browsers, or pass --browser / --cookie / Copy as cURL)
+gem login
+gem login --browser arc --profile Default --slot 0
+gem login --cookie "<Cookie header or Copy as cURL from gemini.google.com>"
 
 # Run a single non-interactive prompt (streams output and auto-deletes the ephemeral chat)
 gem -p -m gemini-neon -e high "Summarize the OAuth PKCE flow in 3 bullets"
 
-# Authenticate from your local Chromium browser profile (or reuse connected Paseo Antigravitly accounts automatically)
-gem login --browser chrome --profile Default --slot 0
-
-# Check gateway or local session health, accounts, models, and live 5h/weekly quotas
+# Check status, manage multiple standalone accounts, models, and live 5h/weekly quotas
 gem status
 gem accounts
+gem accounts --default you@gmail.com
 gem models
 gem usage
 

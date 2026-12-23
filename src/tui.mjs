@@ -283,6 +283,8 @@ export async function runGemTui({
   resolveModelList,
   listAllAccounts,
   resolveActiveAccount,
+  loginAccount,
+  logoutAccount,
   fetchUsage,
   runSelfUpdate,
   executeTurn,
@@ -612,7 +614,7 @@ export async function runGemTui({
     const all = listAllAccounts();
     openPicker({
       title: "Google Account",
-      subtitle: "Connected accounts from Paseo Antigravitly & ~/.gem",
+      subtitle: "Connected local & synced accounts",
       searchable: all.length > 4,
       items: all.map((a) => ({
         id: a.id,
@@ -764,6 +766,40 @@ export async function runGemTui({
         state.quota5hLeftPct = null;
         setNotice(`Switched account to ${next.label} (${next.email})`, "ok");
         refreshQuotaQuietly();
+        return;
+      }
+
+      case "login": {
+        if (!loginAccount) {
+          setNotice("Run `gem login` in your terminal to sign in.", "info");
+          return;
+        }
+        startSpinner(arg ? `Signing in from ${arg}…` : "Scanning installed browsers for Gemini session…");
+        try {
+          const acc = await loginAccount(arg);
+          stopSpinner();
+          session.account = acc;
+          const nextModels = resolveModelList(acc);
+          if (!nextModels.some((m) => m.id === session.model) && nextModels[0]) {
+            session.model = nextModels.find((m) => m.id === "gemini-neon")?.id ?? nextModels[0].id;
+          }
+          state.quota5hLeftPct = null;
+          setNotice(`Signed in as ${acc.label} (${acc.email})`, "ok", 4500);
+          refreshQuotaQuietly();
+        } catch (err) {
+          stopSpinner();
+          setNotice(err instanceof Error ? err.message : String(err), "error", 6000);
+        }
+        return;
+      }
+
+      case "logout": {
+        if (!logoutAccount) {
+          setNotice("Run `gem logout` in your terminal to clear local credentials.", "info");
+          return;
+        }
+        const msg = logoutAccount(session.account);
+        setNotice(msg, "info", 4500);
         return;
       }
 

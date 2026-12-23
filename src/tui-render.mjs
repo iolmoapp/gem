@@ -199,24 +199,79 @@ export function fillBgLine(content, bgCode, width) {
 }
 
 // ---------------------------------------------------------------------------
-// Gem branded 2-line logo & Welcome Header (Pi-inspired, rebranded for Gem)
+// Gem Antigravity-style pixel-art Gemini 4-point star logo & Welcome Header
 // ---------------------------------------------------------------------------
 
 export function supportsPixelLogo() {
   return TERM_PROGRAM !== "Apple_Terminal" && !NO_COLOR;
 }
 
+// 12x10 pixel grid (5 terminal rows via half-blocks) matching Antigravity's vibrant rainbow
+// pixel-art style mapped onto the Gemini 4-point star silhouette.
+const GEM_PIXEL_PALETTE = {
+  O: [255, 146, 0],   // vivid Google orange peak
+  R: [255, 86, 94],   // coral-red top-right
+  C: [255, 118, 92],  // warm coral bridge
+  Y: [226, 182, 90],  // golden amber
+  L: [164, 214, 96],  // lime-chartreuse
+  G: [110, 206, 108], // emerald green
+  M: [94, 214, 146],  // mint green
+  T: [92, 192, 182],  // aqua teal
+  P: [216, 106, 116], // rose-coral
+  V: [158, 104, 224], // vibrant violet
+  I: [118, 122, 238], // indigo
+  B: [98, 146, 255],  // Google royal blue
+  S: [96, 182, 255],  // bright sky blue
+  W: [134, 152, 228], // luminous center core
+};
+
+const GEM_STAR_GRID = [
+  ".....OR.....",
+  ".....OC.....",
+  "....YOCR....",
+  "...LGCPVM...",
+  "MGLGTWVIBBSB",
+  "SMGTBWWBIBBS",
+  "...TSBBIB...",
+  "....SBBB....",
+  ".....SB.....",
+  ".....SB.....",
+];
+
+function renderHalfBlockPixelGrid(grid, palette) {
+  const out = [];
+  for (let r = 0; r < grid.length; r += 2) {
+    const topRow = grid[r] || "";
+    const botRow = grid[r + 1] || "";
+    const cols = Math.max(topRow.length, botRow.length);
+    let line = "";
+    for (let c = 0; c < cols; c++) {
+      const topRgb = palette[topRow[c]];
+      const botRgb = palette[botRow[c]];
+      if (!topRgb && !botRgb) {
+        line += " ";
+      } else if (topRgb && !botRgb) {
+        line += `${fgRgb(topRgb[0], topRgb[1], topRgb[2])}▀${T.reset}`;
+      } else if (!topRgb && botRgb) {
+        line += `${fgRgb(botRgb[0], botRgb[1], botRgb[2])}▄${T.reset}`;
+      } else {
+        line += `${fgRgb(topRgb[0], topRgb[1], topRgb[2])}${bgRgb(botRgb[0], botRgb[1], botRgb[2])}▀${T.reset}`;
+      }
+    }
+    out.push(line);
+  }
+  return out;
+}
+
 /**
- * 4-cell × 2-line Gemini diamond/sparkle pixel emblem (half-block art)
- * in Gemini cyan -> blue -> violet, with text fallback on Apple Terminal.
+ * 12-cell × 5-line Antigravity-style rainbow pixel-art Gemini 4-point star emblem,
+ * with clean wordmark fallback on Apple Terminal / NO_COLOR.
  */
 export function gemLogoLines() {
   if (!supportsPixelLogo()) {
-    return [`${T.bold}${T.cyan}✦${T.blue}g${T.violet}e${T.indigo}m${T.reset}`, ""];
+    return [`${T.bold}${T.cyan}✦${T.blue} g${T.violet}e${T.indigo}m${T.reset}`];
   }
-  const top = `${T.cyan} ▄${T.blue}█${T.violet}▄ ${T.reset}`;
-  const bottom = `${T.blue} ▀${T.violet}█${T.indigo}▀ ${T.reset}`;
-  return [top, bottom];
+  return renderHalfBlockPixelGrid(GEM_STAR_GRID, GEM_PIXEL_PALETTE);
 }
 
 export function formatCwdShort(cwd) {
@@ -234,34 +289,35 @@ export function formatCwdShort(cwd) {
 
 export function renderWelcomeHeader({ version, model, effort, mode, account, modelsCount, cwd, gitBranch, width }) {
   const w = Math.max(44, width);
-  const [logoTop, logoBottom] = gemLogoLines();
+  const logoLines = gemLogoLines();
   const titleLine =
-    `${T.bold}${T.blue}gem${T.reset} ${T.muted}v${version}${T.reset}` +
-    `  ${T.border}·${T.reset}  ${T.text}${model}${T.reset} ${effortBorderColor(effort)}(${effort})${T.reset}` +
-    `  ${T.border}·${T.reset}  ${T.subtle}${account.label} (${account.email})${T.reset}`;
-  const subLine =
-    `${T.muted}${formatCwdShort(cwd)}${gitBranch ? ` (${gitBranch})` : ""}${T.reset}` +
+    `${T.bold}${T.text}gem${T.reset} ${T.muted}v${version}${T.reset}` +
+    `  ${T.border}·${T.reset}  ${T.text}${model}${T.reset} ${effortBorderColor(effort)}(${effort})${T.reset}`;
+  const accountLine =
+    `${T.subtle}${account.label}${T.reset} ${T.muted}(${account.email})${T.reset}` +
     `  ${T.border}·${T.reset}  ${T.muted}${modelsCount} model${modelsCount === 1 ? "" : "s"} · mode:${mode}${T.reset}`;
-
-  const hints = [
+  const cwdLine = `${T.muted}${formatCwdShort(cwd)}${gitBranch ? ` (${gitBranch})` : ""}${T.reset}`;
+  const hintsLine = [
     `${T.subtle}/${T.muted} commands`,
     `${T.subtle}@${T.muted} files`,
     `${T.subtle}!${T.muted} shell`,
     `${T.subtle}shift+tab${T.muted} thinking`,
     `${T.subtle}ctrl+l${T.muted} model`,
-    `${T.subtle}esc${T.muted} stop`,
   ].join(` ${T.border}·${T.reset} `);
 
-  const lines = [];
-  if (logoBottom) {
-    lines.push(truncateVisible(`${logoTop}  ${titleLine}`, w));
-    lines.push(truncateVisible(`${logoBottom}  ${subLine}`, w));
+  const lines = [""];
+  if (logoLines.length >= 5) {
+    const rightRows = ["", titleLine, accountLine, cwdLine, hintsLine];
+    for (let i = 0; i < logoLines.length; i++) {
+      const right = rightRows[i] || "";
+      lines.push(truncateVisible(right ? ` ${logoLines[i]}   ${right}` : ` ${logoLines[i]}`, w));
+    }
   } else {
-    lines.push(truncateVisible(`${logoTop}  ${titleLine}`, w));
-    lines.push(truncateVisible(`      ${subLine}`, w));
+    lines.push(truncateVisible(` ${logoLines[0]}   ${titleLine}`, w));
+    lines.push(truncateVisible(`         ${accountLine}`, w));
+    lines.push(truncateVisible(`         ${cwdLine}`, w));
+    lines.push(truncateVisible(`         ${hintsLine}`, w));
   }
-  lines.push("");
-  lines.push(truncateVisible(`  ${hints}`, w));
   lines.push("");
   return lines;
 }
@@ -275,6 +331,8 @@ export const SLASH_COMMANDS = [
   { name: "thinking", aliases: ["effort", "e"], args: "[low|medium|high]", description: "Set thinking effort (Shift+Tab)", opensPicker: "thinking" },
   { name: "mode", aliases: [], args: "[ask|auto|chat]", description: "Set tool permission mode", opensPicker: "mode" },
   { name: "account", aliases: ["accounts"], args: "[name|email]", description: "Switch connected Google account", opensPicker: "account" },
+  { name: "login", aliases: [], args: "[browser]", description: "Sign in to Gemini from browser profile" },
+  { name: "logout", aliases: [], args: "", description: "Clear saved local ~/.gem credentials" },
   { name: "usage", aliases: ["quota"], args: "", description: "Show live 5h & weekly Gemini quota limits" },
   { name: "new", aliases: ["clear"], args: "", description: "Start a new conversation (clear history)" },
   { name: "copy", aliases: [], args: "", description: "Copy last assistant response (Ctrl+X)" },

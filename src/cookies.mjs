@@ -3,8 +3,8 @@
 
 import { execFile } from "node:child_process";
 import { createDecipheriv, createHash, pbkdf2Sync } from "node:crypto";
-import { constants } from "node:fs";
-import { access, copyFile, mkdtemp, rm } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { access, copyFile, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -201,6 +201,88 @@ export function checkCookieHealth(cookieHeader) {
     missingCore,
     signingOk,
   };
+}
+
+/**
+ * Accepts either a raw `Cookie:` header string or a full `Copy as cURL` command copied from
+ * Chrome/Firefox/Safari DevTools and extracts the normalized cookie header string.
+ */
+export function extractCookieHeaderFromInput(rawInput) {
+  const raw = String(rawInput || "").trim();
+  if (!raw) return "";
+
+  // Match `-H 'cookie: ...'`, `-H "Cookie: ..."`, or `-b '...'` / `--cookie '...'` from cURL.
+  const curlHeader = /(?:-H|--header)\s+(['"])\s*cookie:\s*([\s\S]*?)\1/i.exec(raw);
+  if (curlHeader?.[2]) {
+    return curlHeader[2].replace(/\r?\n/g, " ").trim();
+  }
+  const curlCookieFlag = /(?:-b|--cookie)\s+(['"])([\s\S]*?)\1/i.exec(raw);
+  if (curlCookieFlag?.[2]) {
+    return curlCookieFlag[2].replace(/\r?\n/g, " ").trim();
+  }
+  return raw.replace(/^cookie:\s*/i, "").replace(/\r?\n/g, " ").trim();
+}
+
+const AUTO_DISCOVERY_BROWSERS = ["chrome", "arc", "brave", "edge", "chromium", "vivaldi", "canary", "opera", "comet"];
+
+/**
+ * Discovers installed Chromium browsers and profile directories on macOS and Linux for
+ * zero-config standalone `gem login` (no Paseo or Antigravitly required).
+ */
+export async function discoverInstalledChromiumProfiles() {
+  if (process.platform === "win32") return [];
+  const home = homedir();
+  const found = [];
+
+  for (const browser of AUTO_DISCOVERY_BROWSERS) {
+    const userDataDir =
+      process.platform === "darwin"
+        ? getMacBrowserSpec(browser, home)?.userDataDir ?? null
+        : process.platform === "linux"
+          ? getLinuxBrowserUserDataDir(browser, home)
+          : null;
+    if (!userDataDir || !existsSync(userDataDir)) continue;
+
+    let profileNames = new Map();
+    try {
+      const localState = JSON.parse(await readFile(join(userDataDir, "Local State"), "utf8"));
+      const cache = localState?.profile?.info_cache;
+      if (cache && typeof cache === "object") {
+        for (const [dir, meta] of Object.entries(cache)) {
+          if (meta && typeof meta === "object") {
+            profileNames.set(dir, String(meta.name || dir));
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable Local State.
+    }
+
+    let entries = [];
+    try {
+      entries = await readdir(userDataDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const dirs = entries
+      .filter((e) => e.isDirectory() && (e.name === "Default" || /^Profile \d+$/.test(e.name) || profileNames.has(e.name)))
+      .map((e) => e.name)
+      .sort((a, b) => (a === "Default" ? -1 : b === "Default" ? 1 : a.localeCompare(b)));
+
+    for (const profileDir of dirs) {
+      const hasDb =
+        existsSync(join(userDataDir, profileDir, "Cookies")) ||
+        existsSync(join(userDataDir, profileDir, "Network", "Cookies"));
+      if (!hasDb) continue;
+      found.push({
+        browser,
+        profileDir,
+        profileName: profileNames.get(profileDir) || profileDir,
+      });
+    }
+  }
+  return found;
 }
 
 export async function extractChromiumGoogleCookies(browser = "chrome", profileDir = "Default") {
