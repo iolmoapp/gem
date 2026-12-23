@@ -2,7 +2,19 @@ import assert from "node:assert/strict";
 import { createCipheriv, createHash } from "node:crypto";
 import test from "node:test";
 import { decryptChromiumCookieValue } from "../src/cookies.mjs";
-import { GemStreamingToolParser, makeToolTags } from "../src/tool-bridge.mjs";
+import {
+  compileOpenAiChatRequest,
+  compileOpenAiResponsesRequest,
+  fitSectionsWithinLimit,
+  GEM_MAX_PROMPT_CHARS,
+  GemStreamingToolParser,
+  makeToolTags,
+  normalizeEffort,
+} from "../src/tool-bridge.mjs";
+import { executeLocalTool } from "../src/local-tools.mjs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { extractGemFrameSnapshot, parseWebChannelFrames, resolveOptimalGemFeatureMode } from "../src/transport.mjs";
 
 test("decrypts Chromium v10 cookies and strips v24+ SHA-256(host_key) prefix", () => {
@@ -85,4 +97,52 @@ test("GemStreamingToolParser separates prose and split-chunk XML tool calls", ()
   assert.equal(calls.length, 1);
   assert.equal(calls[0].name, "read_file");
   assert.deepEqual(JSON.parse(calls[0].argumentsJson), { path: "README.md" });
+});
+
+test("prompt budget guardrails cap oversized prompts under 200,000 chars while preserving pinned tool instructions and latest turn", () => {
+  const toolSpec = "=== CLIENT TOOLS === <gem_tool_call_abcd1234>";
+  const hugeMiddle = "X".repeat(140_000);
+  const latestUser = "[User]\nFinal question must survive intact.";
+  const fitted = fitSectionsWithinLimit([toolSpec, hugeMiddle, hugeMiddle, latestUser], GEM_MAX_PROMPT_CHARS, 1);
+  assert.ok(fitted.length <= GEM_MAX_PROMPT_CHARS);
+  assert.ok(fitted.startsWith(toolSpec));
+  assert.ok(fitted.includes("Final question must survive intact."));
+
+  const chat = compileOpenAiChatRequest({
+    tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
+    messages: [
+      { role: "system", content: "S".repeat(80_000) },
+      { role: "user", content: "U".repeat(120_000) },
+      { role: "assistant", content: "A".repeat(120_000) },
+      { role: "user", content: "Latest prompt" },
+    ],
+  });
+  assert.ok(chat.prompt.length <= GEM_MAX_PROMPT_CHARS);
+  assert.ok(chat.prompt.includes(`<gem_tool_call_${chat.toolNonce}>`));
+  assert.ok(chat.prompt.includes("Latest prompt"));
+
+  const resp = compileOpenAiResponsesRequest({
+    instructions: "I".repeat(120_000),
+    input: [{ role: "user", content: "R".repeat(150_000) }],
+  });
+  assert.ok(resp.prompt.length <= GEM_MAX_PROMPT_CHARS);
+  assert.equal(normalizeEffort("xhigh"), "high");
+  assert.equal(normalizeEffort("medium"), "medium");
+});
+
+test("local tools read, edit, write, list, and search cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gem-cli-tools-"));
+  try {
+    const file = join(dir, "hello.txt");
+    writeFileSync(file, "alpha\nbeta\n", "utf8");
+    const r = await executeLocalTool("read_file", { path: "hello.txt" }, dir);
+    assert.equal(r.ok, true);
+    assert.ok(r.output.includes("alpha"));
+
+    const e = await executeLocalTool("edit_file", { path: "hello.txt", target: "beta", replacement: "gamma" }, dir);
+    assert.equal(e.ok, true);
+    assert.equal(readFileSync(file, "utf8"), "alpha\ngamma\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

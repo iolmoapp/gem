@@ -79,10 +79,77 @@ export function buildToolSystemInstruction(tools, nonce, toolChoice, options = {
   ].join("\n");
 }
 
+export const GEM_MAX_PROMPT_CHARS = 190_000;
+
+export function compactTextMiddle(text, maxChars) {
+  const s = String(text ?? "");
+  if (s.length <= maxChars) return s;
+  if (maxChars <= 64) return s.slice(0, Math.max(1, maxChars));
+  const omitted = s.length - maxChars;
+  const marker = `\n...[truncated ${omitted} chars to fit Gemini 200,000-char limit]...\n`;
+  const avail = Math.max(16, maxChars - marker.length);
+  const head = Math.ceil(avail * 0.6);
+  const tail = avail - head;
+  return `${s.slice(0, head)}${marker}${s.slice(s.length - tail)}`;
+}
+
+export function fitSectionsWithinLimit(sections, maxChars = GEM_MAX_PROMPT_CHARS, pinnedPrefixCount = 0) {
+  const clean = sections.map((s) => String(s ?? "").trim()).filter(Boolean);
+  if (clean.length === 0) return "Hello";
+  const joined = clean.join("\n\n");
+  if (joined.length <= maxChars) return joined;
+
+  const pinned = clean.slice(0, Math.min(pinnedPrefixCount, clean.length));
+  const rest = clean.slice(pinned.length);
+  const pinnedText = pinned.join("\n\n");
+  const separatorOverhead = pinnedText ? 2 : 0;
+  let remaining = maxChars - pinnedText.length - separatorOverhead;
+
+  if (remaining <= 512 || rest.length === 0) {
+    return compactTextMiddle(joined, maxChars);
+  }
+
+  // Keep the most recent turns/outputs intact first and compact or drop oldest middle entries.
+  const keptTail = [];
+  let omittedCount = 0;
+  const noticeReserve = 80;
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const item = rest[i];
+    const needed = item.length + (keptTail.length > 0 ? 2 : 0);
+    if (needed <= remaining - (i > 0 ? noticeReserve : 0)) {
+      keptTail.unshift(item);
+      remaining -= needed;
+    } else if (keptTail.length === 0) {
+      keptTail.unshift(compactTextMiddle(item, Math.max(256, remaining - (i > 0 ? noticeReserve : 0))));
+      remaining = 0;
+      omittedCount += i;
+      break;
+    } else {
+      omittedCount += i + 1;
+      break;
+    }
+  }
+
+  const finalSections = [
+    ...pinned,
+    ...(omittedCount > 0 ? [`[...${omittedCount} earlier message(s) omitted to stay within Gemini's 200,000-character limit...]`] : []),
+    ...keptTail,
+  ];
+  const candidate = finalSections.join("\n\n").trim() || "Hello";
+  return candidate.length <= maxChars ? candidate : compactTextMiddle(candidate, maxChars);
+}
+
+export function normalizeEffort(raw, fallback = "high") {
+  const lower = String(raw ?? "").trim().toLowerCase();
+  if (lower === "low" || lower === "medium" || lower === "high") return lower;
+  if (lower === "xhigh" || lower === "max" || lower === "extra" || lower === "extended") return "high";
+  return fallback;
+}
+
 export function extractEffortFromBody(body, headerEffort) {
-  if (headerEffort?.trim()) return headerEffort.trim().toLowerCase();
-  if (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) return body.reasoning_effort.trim().toLowerCase();
-  if (typeof body.reasoning?.effort === "string" && body.reasoning.effort.trim()) return body.reasoning.effort.trim().toLowerCase();
+  if (headerEffort?.trim()) return normalizeEffort(headerEffort);
+  if (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) return normalizeEffort(body.reasoning_effort);
+  if (typeof body.reasoning?.effort === "string" && body.reasoning.effort.trim()) return normalizeEffort(body.reasoning.effort);
   if (body.thinking?.type === "disabled") return "low";
   return "high";
 }
@@ -119,7 +186,12 @@ export function compileOpenAiChatRequest(body, headerEffort) {
     }
   }
 
-  return { prompt: sections.join("\n\n").trim() || "Hello", toolNonce: nonce, allowedToolNames, effort: extractEffortFromBody(body, headerEffort) };
+  return {
+    prompt: fitSectionsWithinLimit(sections, GEM_MAX_PROMPT_CHARS, nonce ? 1 : 0),
+    toolNonce: nonce,
+    allowedToolNames,
+    effort: extractEffortFromBody(body, headerEffort),
+  };
 }
 
 export function compileOpenAiResponsesRequest(body, headerEffort) {
@@ -156,7 +228,12 @@ export function compileOpenAiResponsesRequest(body, headerEffort) {
     }
   }
 
-  return { prompt: sections.join("\n\n").trim() || "Hello", toolNonce: nonce, allowedToolNames, effort: extractEffortFromBody(body, headerEffort) };
+  return {
+    prompt: fitSectionsWithinLimit(sections, GEM_MAX_PROMPT_CHARS, nonce ? 1 : 0),
+    toolNonce: nonce,
+    allowedToolNames,
+    effort: extractEffortFromBody(body, headerEffort),
+  };
 }
 
 export class GemStreamingToolParser {

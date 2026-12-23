@@ -27,7 +27,8 @@ Traditional Gemini Web wrappers spawn Python interpreters and `curl` subprocesse
 - **39 ms Chromium cookie + WAL extraction:** Uses Node 22's built-in `node:sqlite` (`DatabaseSync`) with an ephemeral `Cookies` + `-wal` + `-shm` copy and cached OS keychain keys—never locks running browsers and captures fresh rotated `__Secure-1PSIDTS` tokens immediately.
 - **Zero leftover Gemini app chats:** Automatically deletes every ephemeral conversation via `GzXR5e` immediately on completion, plus idempotent `3.5s` and `12s` sweeps to catch late-committed Remy sidebar entries.
 - **OpenAI Chat &amp; Responses gateway (`127.0.0.1:18081/v1`):** Exposes `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE + `reasoning_content` + `tool_calls`), and `/v1/responses` (Codex-ready) with a nonce-tagged streaming XML tool bridge and local-host override against Google Drive refusals.
-- **Google 4-tier reasoning alignment:** Maps `low`, `medium`, `high`, and `xhigh` (Extra) directly to native protobuf `x-goog-ext-525001261-bin` headers.
+- **Google 3-tier reasoning alignment:** Maps `low`, `medium`, and `high` (default `high`) directly to native protobuf `x-goog-ext-525001261-bin` headers, with automatic 200k-character prompt compaction guardrails.
+- **Interactive terminal coding agent (`gem`):** Type `gem` to launch an interactive REPL with streaming output, local filesystem & shell tools (`read_file`, `edit_file`, `write_file`, `list_dir`, `search_files`, `run_command`), slash commands (`/model`, `/effort`, `/mode`, `/account`, `/usage`, `/clear`), non-interactive `-p`/`--print` mode, and `gem update`.
 
 <p align="center">
   <img src="assets/benchmarks.png" alt="Gem Speed Benchmarks &amp; Architecture" width="100%" />
@@ -56,17 +57,23 @@ gem --version
 ## CLI Usage
 
 ```bash
-# Authenticate from your local Chromium browser profile (Chrome, Canary, Brave, Arc, Edge, Vivaldi, Chromium)
+# Launch the interactive Gemini coding agent in the current directory (like agy)
+gem
+
+# Run a single non-interactive prompt (streams output and auto-deletes the ephemeral chat)
+gem -p -m gemini-neon -e high "Summarize the OAuth PKCE flow in 3 bullets"
+
+# Authenticate from your local Chromium browser profile (or reuse connected Paseo Antigravitly accounts automatically)
 gem login --browser chrome --profile Default --slot 0
 
-# Check gateway or local session health
+# Check gateway or local session health, accounts, models, and live 5h/weekly quotas
 gem status
-
-# List models available on your account
+gem accounts
 gem models
+gem usage
 
-# Run a fast turn (ephemeral remote chat is auto-deleted after completion)
-gem chat -m gemini-neon -e high "Summarize the OAuth PKCE flow in 3 bullets"
+# Update gem CLI to the latest version from GitHub
+gem update
 
 # Start the standalone OpenAI-compatible local gateway
 gem gateway --port 18081 --key your-local-secret

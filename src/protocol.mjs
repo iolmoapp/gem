@@ -480,3 +480,142 @@ export async function listGeminiWebConversations({
   }
   return items;
 }
+
+const GSTATIC_ASSETS_BASE = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/";
+const USAGE_QUERY_VARIABLES = {
+  includeUsageLimits: true,
+  g1Request: {
+    entrypoints: [
+      "GEMINI_USAGE_SETTINGS_UPGRADE_BANNER",
+      "GEMINI_USAGE_SETTINGS_AI_CREDITS_UPSELL_CARD",
+      "GEMINI_USAGE_SETTINGS_UPGRADE_AND_CREDITS_BANNER",
+    ],
+  },
+  workspaceRequest: {
+    recommendationsForSurfaceRequests: [
+      {
+        recommendationSurface: { rpOnramp: "GEMINI_CHAT_USAGE_LIMITS_UPSELL", version: "1" },
+        maxRecommendationCount: 1,
+      },
+    ],
+  },
+};
+
+function findUniqueMatches(source, pattern) {
+  return [...new Set(Array.from(source.matchAll(pattern), (m) => m[1]))];
+}
+
+async function discoverUsageQuerySignature(html, signal) {
+  const cache = new Map();
+  const loadAsset = (fileName) => {
+    if (cache.has(fileName)) return cache.get(fileName);
+    const p = gemHttpRequest(new URL(fileName, GSTATIC_ASSETS_BASE).toString(), { signal, timeoutMs: 12_000 })
+      .then((r) => (r.status >= 200 && r.status < 300 ? r.text : ""))
+      .catch(() => "");
+    cache.set(fileName, p);
+    return p;
+  };
+  const extractSig = (script) =>
+    /\bid:\s*["'`]([\w./+=-]+)["'`]\s*,\s*metadata:\s*\{[^}]*\}\s*,\s*name:\s*["'`]UsagePageQuery["'`]/.exec(script)?.[1];
+
+  for (const file of findUniqueMatches(html, /\/assets\/(UsagePage(?:Surface|Loading)?-[\w-]+\.js)/g).slice(0, 4)) {
+    const sig = extractSig(await loadAsset(file));
+    if (sig) return sig;
+  }
+  for (const entry of findUniqueMatches(html, /\/assets\/(islands-[\w-]+\.js)/g).slice(0, 2)) {
+    const routes = findUniqueMatches(await loadAsset(entry), /\.\/(usage-[\w-]+\.js)/g);
+    for (const route of routes.slice(0, 2)) {
+      const body = await loadAsset(route);
+      const direct = extractSig(body);
+      if (direct) return direct;
+      const chunks = findUniqueMatches(body, /\.\/((?:UsagePage[\w]*|shared)-[\w-]+\.js)/g);
+      const bodies = await Promise.all(chunks.slice(0, 16).map(loadAsset));
+      const found = bodies.map(extractSig).find(Boolean);
+      if (found) return found;
+    }
+  }
+  throw new Error("Could not locate Gemini Web usage query signature.");
+}
+
+export async function fetchGeminiWebUsage({ cookie, slot = "0", signal }) {
+  const authuser = String(Number(slot || "0"));
+  const prefix = authuser === "0" ? "" : `/u/${authuser}`;
+  const pageRes = await gemHttpRequest(`${GEM_ORIGIN}${prefix}/app`, {
+    method: "GET",
+    headers: { Cookie: cookie, "X-Goog-AuthUser": authuser },
+    signal,
+    timeoutMs: 15_000,
+  });
+  if (pageRes.status < 200 || pageRes.status >= 300 || !pageRes.text) {
+    throw new Error("Gemini Web session expired or is not signed in.");
+  }
+  const wiz = parseFullWizData(pageRes.text);
+  const sig = await discoverUsageQuerySignature(pageRes.text, signal);
+  const qs = new URLSearchParams({
+    query_signature: sig,
+    variables: JSON.stringify(USAGE_QUERY_VARIABLES),
+  });
+  const url = `${GEM_ORIGIN}${prefix}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?${qs.toString()}`;
+  const authHdr = buildSapisidAuthorizationHeader(cookie);
+  const qRes = await gemHttpRequest(url, {
+    method: "GET",
+    headers: {
+      Cookie: cookie,
+      "X-Goog-AuthUser": authuser,
+      Accept: "application/json",
+      Origin: GEM_ORIGIN,
+      ...(authHdr ? { Authorization: authHdr } : {}),
+    },
+    signal,
+    timeoutMs: 15_000,
+  });
+  if (qRes.status < 200 || qRes.status >= 300) {
+    throw new Error(`Gemini Web usage request failed (HTTP ${qRes.status}).`);
+  }
+  const parsed = JSON.parse(qRes.text.replace(/^\s*\)\]\}'\s*/, ""));
+  const nodes = [];
+  const walk = (v, d = 0) => {
+    if (d > 14 || !v || typeof v !== "object") return;
+    if (Array.isArray(v)) {
+      for (const it of v) walk(it, d + 1);
+      return;
+    }
+    if (v.getUsageInfo && Array.isArray(v.getUsageInfo.pools)) nodes.push(v.getUsageInfo);
+    for (const c of Object.values(v)) walk(c, d + 1);
+  };
+  walk(parsed);
+
+  let planLabel = null;
+  const byKind = new Map();
+  for (const info of nodes) {
+    if (!planLabel && typeof info.subscriptionTier === "string") {
+      const up = info.subscriptionTier.toUpperCase();
+      planLabel = up === "TIER1" || up === "PRO" ? "Google AI Pro" : up === "TIER2" || up === "ULTRA" ? "Google AI Ultra" : up === "HELIUM" || up === "PLUS" ? "Google AI Plus" : info.subscriptionTier;
+    }
+    for (const pool of info.pools ?? []) {
+      if (pool?.poolType !== "GXU_FIVE_HOURLY" && pool?.poolType !== "GXU_WEEKLY") continue;
+      const kind = pool.poolType === "GXU_FIVE_HOURLY" ? "5h" : "weekly";
+      const label = kind === "5h" ? "Gemini · 5h" : "Gemini · Weekly";
+      const rawUsed = pool.percentageUsed;
+      const fractionUsed =
+        typeof rawUsed === "number" && Number.isFinite(rawUsed) && rawUsed >= 0
+          ? rawUsed > 1 && rawUsed <= 100
+            ? rawUsed / 100
+            : Math.min(rawUsed, 1)
+          : null;
+      const resetsAt =
+        typeof pool.gxu?.windowRefreshesAt === "string" && Number.isFinite(Date.parse(pool.gxu.windowRefreshesAt))
+          ? new Date(pool.gxu.windowRefreshesAt).toISOString()
+          : null;
+      const prev = byKind.get(kind);
+      byKind.set(kind, {
+        kind,
+        label,
+        fractionUsed: prev?.fractionUsed ?? fractionUsed,
+        resetsAt: prev?.resetsAt ?? resetsAt,
+      });
+    }
+  }
+  const windows = [byKind.get("5h"), byKind.get("weekly")].filter(Boolean);
+  return { email: wiz.email || null, planLabel, checkedAt: new Date().toISOString(), windows };
+}

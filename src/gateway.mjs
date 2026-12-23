@@ -10,7 +10,7 @@ import {
 } from "./tool-bridge.mjs";
 import { streamGemTurn } from "./transport.mjs";
 
-export const GEM_VERSION = "1.0.0";
+export const GEM_VERSION = "1.1.0";
 
 function sendJson(res, status, payload) {
   if (res.writableEnded) return;
