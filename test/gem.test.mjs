@@ -12,6 +12,22 @@ import {
   normalizeEffort,
 } from "../src/tool-bridge.mjs";
 import { executeLocalTool } from "../src/local-tools.mjs";
+import { GemMcpHub, loadGemMcpConfig, removeGemMcpServer, saveGemMcpServer } from "../src/mcp-client.mjs";
+import {
+  cloneSessionRecord,
+  createSessionRecord,
+  exportSessionMarkdown,
+  forkSessionAtHistoryIndex,
+  listSessionRecords,
+  loadSessionRecord,
+  saveSessionRecord,
+} from "../src/sessions.mjs";
+import {
+  buildSkillInvocationPrompt,
+  formatSkillsForPrompt,
+  loadGemSkills,
+  parseSkillFrontmatter,
+} from "../src/skills.mjs";
 import { parseTerminalInput } from "../src/tui.mjs";
 import {
   computeAutocomplete,
@@ -277,4 +293,121 @@ test("TUI editor layout, markdown renderer, and bottom viewport keep every line 
     extractCookieHeaderFromInput("Cookie: __Secure-1PSID=foo; SAPISID=bar"),
     "__Secure-1PSID=foo; SAPISID=bar",
   );
+});
+
+test("MCP config loader, save/remove, and GemMcpHub bridge formatting work cleanly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gem-mcp-test-"));
+  const gemHome = join(dir, "gem-home");
+  const cwd = join(dir, "proj");
+  mkdirSync(cwd, { recursive: true });
+  try {
+    saveGemMcpServer(gemHome, "demo_http", { type: "http", url: "https://example.com/mcp", description: "Demo HTTP" });
+    saveGemMcpServer(gemHome, "demo_stdio", { type: "stdio", command: "node", args: ["server.mjs"], description: "Demo Stdio" });
+    mkdirSync(join(cwd, ".gem"), { recursive: true });
+    writeFileSync(join(cwd, ".gem", "mcp.json"), JSON.stringify({ mcpServers: { demo_http: { enabled: false } } }));
+
+    const loaded = loadGemMcpConfig({ gemHome, paseoHome: join(dir, "no-paseo"), cwd, env: {} });
+    assert.equal(loaded.servers.size, 2);
+    assert.equal(loaded.servers.get("demo_http")?.enabled, false);
+    assert.equal(loaded.servers.get("demo_stdio")?.enabled, true);
+
+    const hub = new GemMcpHub(loaded.servers);
+    const summary = hub.formatConnectedSummary();
+    assert.ok(summary.includes("demo_stdio"));
+    assert.ok(!summary.includes("demo_http"));
+
+    assert.equal(removeGemMcpServer(gemHome, "demo_http"), true);
+    assert.equal(removeGemMcpServer(gemHome, "missing"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Skills loader parses multi-line YAML frontmatter, formats prompt, and wires /skill:<name> autocomplete", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gem-skills-test-"));
+  const gemHome = join(dir, "gem-home");
+  const skillDir = join(gemHome, "skills", "review-code");
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(
+    join(skillDir, "SKILL.md"),
+    "---\nname: review-code\ndescription: >\n  Review diffs carefully\n  for bugs.\n---\n\nAlways inspect edge cases.\n",
+  );
+  try {
+    const meta = parseSkillFrontmatter(readFileSync(join(skillDir, "SKILL.md"), "utf8"));
+    assert.equal(meta.name, "review-code");
+    assert.equal(meta.description, "Review diffs carefully for bugs.");
+
+    const loaded = loadGemSkills({ gemHome, paseoHome: join(dir, "no-paseo"), cwd: dir, env: {} });
+    assert.equal(loaded.skills.length, 1);
+    assert.equal(loaded.skills[0].name, "review-code");
+    assert.ok(formatSkillsForPrompt(loaded.skills).includes("<available_skills>"));
+
+    const invoked = buildSkillInvocationPrompt(loaded.skills[0], "check src/app.mjs");
+    assert.ok(invoked.includes('<skill name="review-code"'));
+    assert.ok(invoked.includes("check src/app.mjs"));
+
+    const ac = computeAutocomplete("/skill:rev", 10, {
+      cwd: dir,
+      models: [],
+      accounts: [],
+      skills: loaded.skills,
+      mcpServers: [{ name: "github", transport: "http", enabled: true, target: "api.githubcopilot.com/mcp" }],
+    });
+    assert.equal(ac?.kind, "slash");
+    assert.equal(ac?.items[0]?.id, "skill:review-code");
+
+    const mcpAc = computeAutocomplete("/mcp tools git", 14, {
+      cwd: dir,
+      models: [],
+      accounts: [],
+      skills: [],
+      mcpServers: [{ name: "github", transport: "http", enabled: true, target: "api.githubcopilot.com/mcp" }],
+    });
+    assert.equal(mcpAc?.kind, "slash-arg");
+    assert.equal(mcpAc?.items[0]?.insertText, "/mcp tools github");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Session persistence, resume, fork, clone, and markdown export work end to end", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gem-sessions-test-"));
+  try {
+    const rec = createSessionRecord({
+      name: "Refactor auth",
+      cwd: "/tmp/app",
+      model: "gemini-neon",
+      effort: "high",
+      history: [
+        { role: "user", text: "First prompt" },
+        { role: "assistant", text: "First answer" },
+        { role: "user", text: "Second prompt" },
+        { role: "assistant", text: "Second answer" },
+      ],
+    });
+    saveSessionRecord(dir, rec);
+
+    const listed = listSessionRecords(dir, { cwd: "/tmp/app" });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].id, rec.id);
+    assert.equal(listed[0].sameCwd, true);
+
+    const loaded = loadSessionRecord(dir, rec.id);
+    assert.equal(loaded?.history.length, 4);
+
+    const forked = forkSessionAtHistoryIndex(loaded, 2);
+    assert.notEqual(forked.record.id, rec.id);
+    assert.equal(forked.record.history.length, 2);
+    assert.equal(forked.selectedText, "Second prompt");
+
+    const cloned = cloneSessionRecord(loaded);
+    assert.notEqual(cloned.id, rec.id);
+    assert.equal(cloned.history.length, 4);
+
+    const md = exportSessionMarkdown(loaded);
+    assert.ok(md.includes("# Refactor auth"));
+    assert.ok(md.includes("## User\n\nFirst prompt"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

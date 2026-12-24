@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Olmo Pallaroni
 
 import { execFile, spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
+import { buildSkillInvocationPrompt } from "./skills.mjs";
+import { cloneSessionRecord, createSessionRecord, exportSessionMarkdown, forkSessionAtHistoryIndex } from "./sessions.mjs";
 import {
   computeAutocomplete,
   effortBorderColor,
@@ -288,6 +292,16 @@ export async function runGemTui({
   fetchUsage,
   runSelfUpdate,
   executeTurn,
+  mcpHub = null,
+  getSkills = () => [],
+  reloadResources = null,
+  toggleMcpEnabled = null,
+  toggleSkillEnabled = null,
+  persistSession = null,
+  listSavedSessions = null,
+  loadSavedSession = null,
+  savePreferences = null,
+  compactSession = null,
 }) {
   const stdin = process.stdin;
   const stdout = process.stdout;
@@ -303,7 +317,7 @@ export async function runGemTui({
     effort: session.effort,
     mode: session.mode,
     showThinking: session.showThinking,
-    expandTools: false,
+    expandTools: Boolean(session.expandTools),
     historyCount: session.history.length,
     historyChars: 0,
     quota5hLeftPct: null,
@@ -372,6 +386,8 @@ export async function runGemTui({
       cwd,
       models: resolveModelList(session.account),
       accounts: listAllAccounts(),
+      mcpServers: mcpHub ? mcpHub.listServers() : [],
+      skills: getSkills(),
       currentModel: session.model,
       currentEffort: session.effort,
       currentMode: session.mode,
@@ -632,6 +648,384 @@ export async function runGemTui({
     });
   };
 
+  const showMcpServerTools = async (serverName) => {
+    if (!mcpHub) {
+      setNotice("MCP support is disabled (--no-mcp)", "warn");
+      return;
+    }
+    startSpinner(`Listing tools on MCP "${serverName}"…`);
+    try {
+      const tools = await mcpHub.listToolsRaw(serverName);
+      stopSpinner();
+      const lines = [
+        `  ${T.bold}${T.text}MCP Tools: ${T.cyan}${serverName}${T.reset} ${T.muted}(${tools.length})${T.reset}`,
+      ];
+      if (tools.length === 0) {
+        lines.push(`    ${T.muted}No tools reported.${T.reset}`);
+      } else {
+        for (const t of tools) {
+          const desc = typeof t.description === "string" ? t.description.replace(/\s+/g, " ").trim().slice(0, 76) : "";
+          lines.push(`    ${T.blue}${String(t.name).padEnd(26)}${T.reset} ${T.muted}${desc}${T.reset}`);
+        }
+      }
+      lines.push("");
+      commitBlock(lines);
+    } catch (err) {
+      stopSpinner();
+      setNotice(err instanceof Error ? err.message : String(err), "error", 5000);
+    }
+  };
+
+  const reconnectMcpTargets = async (serverName = "") => {
+    if (!mcpHub) {
+      setNotice("MCP support is disabled (--no-mcp)", "warn");
+      return;
+    }
+    startSpinner(serverName ? `Reconnecting MCP "${serverName}"…` : "Reconnecting enabled MCP servers…");
+    try {
+      const results = await mcpHub.reconnect(serverName || undefined);
+      stopSpinner();
+      const okCount = results.filter((r) => r.ok && !r.skipped).length;
+      const failList = results.filter((r) => !r.ok);
+      if (failList.length > 0) {
+        const lines = results.map((r) =>
+          r.ok
+            ? `    ${T.green}✓${T.reset} ${T.text}${r.name}${T.reset} ${T.muted}(${r.toolCount} tools)${T.reset}`
+            : `    ${T.red}✗${T.reset} ${T.text}${r.name}${T.reset} ${T.red}${r.error}${T.reset}`,
+        );
+        commitBlock([`  ${T.bold}${T.text}MCP Reconnect${T.reset}`, ...lines, ""]);
+        setNotice(`Reconnected ${okCount}/${results.length} (${failList.length} failed)`, "warn", 4500);
+      } else {
+        const toolTotal = results.reduce((acc, r) => acc + (r.toolCount || 0), 0);
+        setNotice(
+          serverName
+            ? `Reconnected "${serverName}" (${toolTotal} tools)`
+            : `Reconnected ${okCount} MCP server(s) (${toolTotal} tools)`,
+          "ok",
+          4000,
+        );
+      }
+    } catch (err) {
+      stopSpinner();
+      setNotice(err instanceof Error ? err.message : String(err), "error", 5000);
+    }
+  };
+
+  const openMcpServerActions = (srv) => {
+    openPicker({
+      title: `MCP: ${srv.name}`,
+      subtitle: `${srv.transport.toUpperCase()} · ${srv.enabled ? "enabled" : "disabled"}${srv.lastError ? ` · error: ${srv.lastError.slice(0, 60)}` : ` · ${srv.description || srv.target}`}`,
+      items: [
+        { id: "tools", label: "Inspect tools", detail: "Connect and list tools exposed by this server", active: false },
+        { id: "reconnect", label: "Reconnect", detail: "Drop cached session and reconnect cleanly", active: false },
+        {
+          id: "toggle",
+          label: srv.enabled ? "Disable server" : "Enable server",
+          detail: srv.enabled ? "Stop exposing this server in Gem CLI" : "Re-enable this server in Gem CLI",
+          active: false,
+        },
+        { id: "back", label: "← Back to MCP list", detail: "", active: false },
+      ],
+      onSelect: (action) => {
+        if (action.id === "back") {
+          openMcpPicker();
+        } else if (action.id === "tools") {
+          void showMcpServerTools(srv.name);
+        } else if (action.id === "reconnect") {
+          void reconnectMcpTargets(srv.name);
+        } else if (action.id === "toggle") {
+          const nextEnabled = !srv.enabled;
+          if (toggleMcpEnabled) toggleMcpEnabled(srv.name, nextEnabled);
+          else mcpHub?.setEnabled(srv.name, nextEnabled);
+          setNotice(`MCP "${srv.name}" ${nextEnabled ? "enabled" : "disabled"}`, "ok");
+        }
+      },
+    });
+  };
+
+  const openMcpPicker = () => {
+    if (!mcpHub) {
+      setNotice("MCP support is disabled (--no-mcp)", "warn");
+      return;
+    }
+    const list = mcpHub.listServers();
+    if (list.length === 0) {
+      setNotice("No MCP servers found (~/.gem/mcp.json or MCPsly)", "info", 4000);
+      return;
+    }
+    const enabledCount = list.filter((s) => s.enabled).length;
+    openPicker({
+      title: "MCP Servers",
+      subtitle: `${enabledCount}/${list.length} enabled · select a server to inspect tools, reconnect, or toggle`,
+      searchable: list.length > 5,
+      items: [
+        ...list.map((s) => {
+          const status = !s.enabled
+            ? "disabled"
+            : s.lastError
+              ? "error"
+              : s.connected
+                ? `connected${typeof s.toolCount === "number" ? ` · ${s.toolCount} tools` : ""}`
+                : "ready";
+          return {
+            id: s.name,
+            label: s.name,
+            detail: `${s.transport.toUpperCase()} · ${status} · ${s.description || s.target}`,
+            active: s.enabled,
+            server: s,
+          };
+        }),
+        { id: "__reconnect_all__", label: "Reconnect all enabled servers", detail: "Reset & probe all active MCP servers", active: false },
+        { id: "__reload__", label: "Reload MCP config from disk", detail: "Re-read ~/.gem/mcp.json & synced configs", active: false },
+      ],
+      onSelect: (item) => {
+        if (item.id === "__reconnect_all__") {
+          void reconnectMcpTargets();
+        } else if (item.id === "__reload__") {
+          const info = reloadResources?.();
+          setNotice(info || "Reloaded MCP servers and skills", "ok");
+        } else if (item.server) {
+          openMcpServerActions(item.server);
+        }
+      },
+    });
+  };
+
+  const invokeSkillTurn = async (skill, extraArgs = "") => {
+    try {
+      const prompt = buildSkillInvocationPrompt(skill, extraArgs);
+      commitBlock([
+        `  ${T.cyan}✦${T.reset} ${T.bold}${T.text}/skill:${skill.name}${T.reset}${extraArgs ? ` ${T.subtle}${extraArgs}${T.reset}` : ""}`,
+        "",
+      ]);
+      await runPromptTurn(prompt, { skipUserBubble: true });
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err), "error", 5000);
+    }
+  };
+
+  const openSkillActions = (skill) => {
+    openPicker({
+      title: `Skill: ${skill.name}`,
+      subtitle: skill.description || skill.relPath,
+      items: [
+        { id: "run", label: `Run /skill:${skill.name}`, detail: "Inject full SKILL.md and start turn", active: true },
+        { id: "prefill", label: `Insert /skill:${skill.name} …`, detail: "Type additional arguments before sending", active: false },
+        {
+          id: "toggle",
+          label: skill.enabled ? "Disable skill" : "Enable skill",
+          detail: skill.enabled ? "Hide from model prompt & /skill: autocomplete" : "Re-enable skill",
+          active: false,
+        },
+        { id: "back", label: "← Back to skills list", detail: "", active: false },
+      ],
+      onSelect: (action) => {
+        if (action.id === "back") {
+          openSkillsPicker();
+        } else if (action.id === "run") {
+          void invokeSkillTurn(skill, "");
+        } else if (action.id === "prefill") {
+          state.input = `/skill:${skill.name} `;
+          state.cursor = state.input.length;
+          state.autocompleteDismissed = true;
+          render();
+        } else if (action.id === "toggle") {
+          const next = !skill.enabled;
+          toggleSkillEnabled?.(skill.name, next);
+          setNotice(`Skill "${skill.name}" ${next ? "enabled" : "disabled"}`, "ok");
+        }
+      },
+    });
+  };
+
+  const openSkillsPicker = () => {
+    const list = getSkills();
+    if (list.length === 0) {
+      setNotice("No skills found (~/.gem/skills or SKILLsly)", "info", 4000);
+      return;
+    }
+    const enabledCount = list.filter((s) => s.enabled).length;
+    openPicker({
+      title: "Skills",
+      subtitle: `${enabledCount}/${list.length} enabled · type /skill:<name> directly or select below`,
+      searchable: true,
+      items: list.map((s) => ({
+        id: s.name,
+        label: s.name,
+        detail: `${s.enabled ? "" : "[off] · "}${s.pack ? `${s.pack} · ` : ""}${s.description || s.relPath}`,
+        active: s.enabled,
+        skill: s,
+      })),
+      onSelect: (item) => {
+        if (item.skill) openSkillActions(item.skill);
+      },
+    });
+  };
+
+  const openResumePicker = () => {
+    const saved = listSavedSessions ? listSavedSessions() : [];
+    if (saved.length === 0) {
+      setNotice("No saved sessions in ~/.gem/sessions yet", "info", 3500);
+      return;
+    }
+    openPicker({
+      title: "Resume Session",
+      subtitle: `${saved.length} saved session(s) in ~/.gem/sessions`,
+      searchable: true,
+      items: saved.map((s) => {
+        const label = s.name || s.preview;
+        const when = s.updatedAt ? new Date(s.updatedAt).toLocaleString() : "";
+        return {
+          id: s.id,
+          label,
+          detail: `${s.turns} turn(s) · ${s.model || "gem"}${s.sameCwd ? " · this dir" : ""} · ${when}`,
+          active: s.id === session.id,
+          sessionId: s.id,
+        };
+      }),
+      onSelect: (item) => {
+        const loaded = loadSavedSession?.(item.sessionId);
+        if (!loaded) {
+          setNotice("Could not load session file", "error");
+          return;
+        }
+        session.id = loaded.id;
+        session.name = loaded.name || "";
+        session.createdAt = loaded.createdAt || session.createdAt;
+        session.history = Array.isArray(loaded.history) ? loaded.history : [];
+        if (loaded.model) session.model = loaded.model;
+        if (loaded.effort) session.effort = loaded.effort;
+        const lastAssistant = [...session.history].reverse().find((m) => m.role === "assistant");
+        state.lastAssistantText = lastAssistant?.text || "";
+        recomputeHistoryStats();
+        commitBlock([
+          `  ${T.muted}─── resumed session ${session.name || session.id} (${Math.ceil(session.history.length / 2)} turn(s)) ───${T.reset}`,
+          "",
+        ]);
+        setNotice(`Resumed ${session.name || session.id}`, "ok");
+      },
+    });
+  };
+
+  const openForkPicker = () => {
+    const userEntries = [];
+    for (let i = 0; i < session.history.length; i++) {
+      if (session.history[i]?.role === "user") {
+        userEntries.push({ historyIdx: i, text: String(session.history[i].text || "") });
+      }
+    }
+    if (userEntries.length === 0) {
+      setNotice("No user messages to fork from yet", "warn");
+      return;
+    }
+    openPicker({
+      title: "Fork Session",
+      subtitle: "Select a message to branch from (earlier turns are kept, selected prompt loads into editor)",
+      searchable: userEntries.length > 5,
+      items: userEntries.map((u, idx) => ({
+        id: String(u.historyIdx),
+        label: `#${idx + 1} ${u.text.replace(/\s+/g, " ").trim().slice(0, 64)}`,
+        detail: `${idx} prior turn(s) kept`,
+        active: idx === userEntries.length - 1,
+        historyIdx: u.historyIdx,
+      })),
+      onSelect: (item) => {
+        const { record, selectedText } = forkSessionAtHistoryIndex(
+          {
+            id: session.id,
+            name: session.name,
+            cwd,
+            model: session.model,
+            effort: session.effort,
+            mode: session.mode,
+            accountEmail: session.account?.email || "",
+            history: session.history,
+          },
+          item.historyIdx,
+        );
+        session.id = record.id;
+        session.name = record.name;
+        session.createdAt = record.createdAt;
+        session.history = record.history;
+        const lastAssistant = [...session.history].reverse().find((m) => m.role === "assistant");
+        state.lastAssistantText = lastAssistant?.text || "";
+        persistSession?.(session);
+        recomputeHistoryStats();
+        state.input = selectedText;
+        state.cursor = selectedText.length;
+        state.autocompleteDismissed = true;
+        commitBlock([
+          `  ${T.muted}─── forked into session ${session.id} (${Math.ceil(session.history.length / 2)} turn(s) kept) ───${T.reset}`,
+          "",
+        ]);
+        setNotice("Forked session — edit prompt and press Enter", "ok");
+      },
+    });
+  };
+
+  const openSettingsPicker = () => {
+    openPicker({
+      title: "Gem Settings",
+      subtitle: "Saved to ~/.gem/config.json",
+      items: [
+        {
+          id: "showThinking",
+          label: `Thinking blocks: ${session.showThinking ? "on" : "off"}`,
+          detail: "Show Gemini reasoning summaries (Ctrl+T)",
+          active: session.showThinking,
+        },
+        {
+          id: "expandTools",
+          label: `Expanded tool cards: ${state.expandTools ? "on" : "off"}`,
+          detail: "Show up to 40 lines per tool card (Ctrl+O)",
+          active: state.expandTools,
+        },
+        {
+          id: "mode",
+          label: `Default permission mode: ${session.mode}`,
+          detail: "Cycle ask → auto → chat",
+          active: false,
+        },
+        {
+          id: "effort",
+          label: `Default thinking effort: ${session.effort}`,
+          detail: "Cycle low → medium → high",
+          active: false,
+        },
+        {
+          id: "defaultModel",
+          label: `Set default model to ${session.model}`,
+          detail: "Use this model automatically on next launch",
+          active: false,
+        },
+      ],
+      onSelect: (item) => {
+        if (item.id === "showThinking") {
+          session.showThinking = !session.showThinking;
+          savePreferences?.({ showThinking: session.showThinking });
+          setNotice(`Saved showThinking: ${session.showThinking ? "on" : "off"}`, "ok");
+        } else if (item.id === "expandTools") {
+          state.expandTools = !state.expandTools;
+          session.expandTools = state.expandTools;
+          savePreferences?.({ expandTools: state.expandTools });
+          setNotice(`Saved expandTools: ${state.expandTools ? "on" : "off"}`, "ok");
+        } else if (item.id === "mode") {
+          const order = ["ask", "auto", "chat"];
+          session.mode = order[(order.indexOf(session.mode) + 1) % order.length];
+          savePreferences?.({ defaultMode: session.mode });
+          setNotice(`Saved default mode: ${session.mode}`, "ok");
+        } else if (item.id === "effort") {
+          session.effort = EFFORT_CYCLE[(EFFORT_CYCLE.indexOf(session.effort) + 1) % EFFORT_CYCLE.length];
+          savePreferences?.({ defaultEffort: session.effort });
+          setNotice(`Saved default effort: ${session.effort}`, "ok");
+        } else if (item.id === "defaultModel") {
+          savePreferences?.({ defaultModel: session.model });
+          setNotice(`Saved default model: ${session.model}`, "ok");
+        }
+      },
+    });
+  };
+
   const askToolConfirmPicker = (toolName, summary) =>
     new Promise((resolve) => {
       openPicker({
@@ -679,6 +1073,19 @@ export async function runGemTui({
     const cmd = (rawCmd || "").toLowerCase();
     const arg = rest.join(" ").trim();
 
+    // Dynamic Pi-style `/skill:<name> [args]` invocation
+    if (cmd.startsWith("skill:")) {
+      const skillName = rawCmd.slice(6).trim();
+      const skills = getSkills();
+      const matched = skills.find((s) => s.name.toLowerCase() === skillName.toLowerCase());
+      if (!matched) {
+        setNotice(`Skill "${skillName}" not found — type /skills to list available skills`, "warn", 4000);
+        return;
+      }
+      await invokeSkillTurn(matched, arg);
+      return;
+    }
+
     switch (cmd) {
       case "exit":
       case "quit":
@@ -687,13 +1094,243 @@ export async function runGemTui({
         return;
 
       case "new":
-      case "clear":
+      case "clear": {
+        const fresh = createSessionRecord({
+          cwd,
+          model: session.model,
+          effort: session.effort,
+          mode: session.mode,
+          accountEmail: session.account?.email || "",
+        });
+        session.id = fresh.id;
+        session.name = "";
+        session.createdAt = fresh.createdAt;
         session.history = [];
         state.lastAssistantText = "";
         recomputeHistoryStats();
         commitBlock([`${T.muted}  ─── new conversation ───${T.reset}`, ""]);
         setNotice("Started fresh conversation", "ok");
         return;
+      }
+
+      case "mcp": {
+        if (!mcpHub) {
+          setNotice("MCP support is disabled (--no-mcp)", "warn");
+          return;
+        }
+        if (!arg) {
+          openMcpPicker();
+          return;
+        }
+        const [sub, ...subRest] = arg.split(/\s+/);
+        const subCmd = sub.toLowerCase();
+        const target = subRest.join(" ").trim();
+        if (subCmd === "list" || subCmd === "ls") {
+          const list = mcpHub.listServers();
+          const lines = [`  ${T.bold}${T.text}MCP Servers${T.reset} ${T.muted}(${list.filter((s) => s.enabled).length}/${list.length} enabled)${T.reset}`];
+          if (list.length === 0) {
+            lines.push(`    ${T.muted}No MCP servers configured.${T.reset}`);
+          } else {
+            for (const s of list) {
+              const dot = !s.enabled ? `${T.muted}○${T.reset}` : s.lastError ? `${T.red}✗${T.reset}` : s.connected ? `${T.green}●${T.reset}` : `${T.cyan}◦${T.reset}`;
+              lines.push(`    ${dot} ${T.bold}${T.text}${s.name.padEnd(20)}${T.reset} ${T.muted}${s.transport.toUpperCase().padEnd(6)} ${s.description || s.target}${T.reset}`);
+            }
+          }
+          lines.push("");
+          commitBlock(lines);
+          return;
+        }
+        if (subCmd === "tools") {
+          if (!target) {
+            setNotice("Usage: /mcp tools <server>", "warn");
+            return;
+          }
+          await showMcpServerTools(target);
+          return;
+        }
+        if (subCmd === "reconnect" || subCmd === "reload") {
+          await reconnectMcpTargets(target);
+          return;
+        }
+        if (subCmd === "enable" || subCmd === "disable") {
+          if (!target) {
+            setNotice(`Usage: /mcp ${subCmd} <server>`, "warn");
+            return;
+          }
+          const next = subCmd === "enable";
+          const ok = toggleMcpEnabled ? toggleMcpEnabled(target, next) : mcpHub.setEnabled(target, next);
+          setNotice(ok ? `MCP "${target}" ${next ? "enabled" : "disabled"}` : `Unknown MCP server "${target}"`, ok ? "ok" : "warn");
+          return;
+        }
+        // Fallback: `/mcp <serverName>` inspects its actions
+        const byName = mcpHub.listServers().find((s) => s.name.toLowerCase() === arg.toLowerCase());
+        if (byName) {
+          openMcpServerActions(byName);
+        } else {
+          setNotice(`Unknown /mcp action "${arg}" — try /mcp, /mcp list, /mcp tools <name>, /mcp reconnect`, "warn", 4500);
+        }
+        return;
+      }
+
+      case "skills":
+      case "skill": {
+        if (!arg) {
+          openSkillsPicker();
+          return;
+        }
+        const [sub, ...subRest] = arg.split(/\s+/);
+        const subCmd = sub.toLowerCase();
+        const target = subRest.join(" ").trim();
+        if (subCmd === "reload") {
+          const info = reloadResources?.();
+          setNotice(info || "Reloaded skills", "ok");
+          return;
+        }
+        if (subCmd === "enable" || subCmd === "disable") {
+          if (!target) {
+            setNotice(`Usage: /skills ${subCmd} <name>`, "warn");
+            return;
+          }
+          const next = subCmd === "enable";
+          const ok = toggleSkillEnabled?.(target, next);
+          setNotice(ok ? `Skill "${target}" ${next ? "enabled" : "disabled"}` : `Unknown skill "${target}"`, ok ? "ok" : "warn");
+          return;
+        }
+        const matched = getSkills().find((s) => s.name.toLowerCase() === subCmd);
+        if (matched) {
+          await invokeSkillTurn(matched, target);
+          return;
+        }
+        setNotice(`Skill "${arg}" not found — type /skills to browse`, "warn");
+        return;
+      }
+
+      case "settings": {
+        openSettingsPicker();
+        return;
+      }
+
+      case "reload": {
+        const msg = reloadResources?.() || "Reloaded configuration, MCPs, and skills";
+        setNotice(msg, "ok", 4000);
+        return;
+      }
+
+      case "compact": {
+        if (session.history.length < 2) {
+          setNotice("Conversation is too short to compact", "info");
+          return;
+        }
+        if (!compactSession) {
+          setNotice("Compaction is unavailable in this mode", "warn");
+          return;
+        }
+        const beforeChars = state.historyChars;
+        startSpinner("Compacting conversation history with Gemini…");
+        try {
+          const summary = await compactSession(session, arg);
+          stopSpinner();
+          session.history = [
+            { role: "user", text: "[Conversation compacted — prior session summary]" },
+            { role: "assistant", text: summary },
+          ];
+          persistSession?.(session);
+          recomputeHistoryStats();
+          commitBlock([
+            `  ${T.green}✓${T.reset} ${T.bold}${T.text}Compacted conversation${T.reset} ${T.muted}(${beforeChars.toLocaleString()} → ${state.historyChars.toLocaleString()} chars)${T.reset}`,
+            ...renderMarkdown(summary, getCols()),
+            "",
+          ]);
+          setNotice("Context compacted", "ok");
+        } catch (err) {
+          stopSpinner();
+          setNotice(`Compaction failed: ${err instanceof Error ? err.message : String(err)}`, "error", 5000);
+        }
+        return;
+      }
+
+      case "resume": {
+        if (!arg) {
+          openResumePicker();
+          return;
+        }
+        const loaded = loadSavedSession?.(arg);
+        if (!loaded) {
+          setNotice(`No saved session matching "${arg}"`, "warn");
+          return;
+        }
+        session.id = loaded.id;
+        session.name = loaded.name || "";
+        session.createdAt = loaded.createdAt || session.createdAt;
+        session.history = Array.isArray(loaded.history) ? loaded.history : [];
+        if (loaded.model) session.model = loaded.model;
+        if (loaded.effort) session.effort = loaded.effort;
+        recomputeHistoryStats();
+        setNotice(`Resumed session ${session.name || session.id}`, "ok");
+        return;
+      }
+
+      case "fork": {
+        openForkPicker();
+        return;
+      }
+
+      case "clone": {
+        const cloned = cloneSessionRecord({
+          id: session.id,
+          name: session.name,
+          cwd,
+          model: session.model,
+          effort: session.effort,
+          mode: session.mode,
+          accountEmail: session.account?.email || "",
+          history: session.history,
+        });
+        session.id = cloned.id;
+        session.name = cloned.name;
+        session.createdAt = cloned.createdAt;
+        persistSession?.(session);
+        setNotice(`Cloned into new session ${session.id}`, "ok");
+        return;
+      }
+
+      case "name": {
+        if (!arg) {
+          setNotice(session.name ? `Session name: ${session.name}` : `Unnamed session (${session.id})`, "info");
+          return;
+        }
+        session.name = arg;
+        persistSession?.(session);
+        setNotice(`Session renamed to "${arg}"`, "ok");
+        return;
+      }
+
+      case "export": {
+        const defaultExt = arg.endsWith(".json") ? ".json" : ".md";
+        const outPath = resolve(cwd, arg || `gem-session-${session.id}${defaultExt}`);
+        const record = {
+          id: session.id,
+          name: session.name,
+          cwd,
+          model: session.model,
+          effort: session.effort,
+          mode: session.mode,
+          accountEmail: session.account?.email || "",
+          createdAt: session.createdAt,
+          updatedAt: new Date().toISOString(),
+          history: session.history,
+        };
+        try {
+          const content = outPath.endsWith(".json")
+            ? `${JSON.stringify(record, null, 2)}\n`
+            : exportSessionMarkdown(record);
+          writeFileSync(outPath, content, "utf8");
+          setNotice(`Exported session to ${outPath}`, "ok", 4500);
+        } catch (err) {
+          setNotice(`Export failed: ${err instanceof Error ? err.message : String(err)}`, "error", 5000);
+        }
+        return;
+      }
 
       case "model":
       case "m": {
@@ -845,13 +1482,20 @@ export async function runGemTui({
         return;
       }
 
+      case "session":
       case "status": {
         const ctxPct = Math.min(100, Math.round((state.historyChars / 190_000) * 100));
+        const mcpList = mcpHub ? mcpHub.listServers() : [];
+        const mcpEnabled = mcpList.filter((s) => s.enabled).length;
+        const skillList = getSkills();
+        const skillEnabled = skillList.filter((s) => s.enabled).length;
         commitBlock([
-          `  ${T.bold}${T.blue}gem${T.reset} ${T.muted}v${version}${T.reset}`,
+          `  ${T.bold}${T.blue}gem${T.reset} ${T.muted}v${version}${T.reset}${session.name ? `  ${T.border}·${T.reset}  ${T.text}${session.name}${T.reset}` : ""}`,
+          `    ${T.muted}Session:${T.reset}  ${T.subtle}${session.id}${T.reset}`,
           `    ${T.muted}Account:${T.reset}  ${T.text}${session.account.label}${T.reset} ${T.subtle}(${session.account.email})${T.reset} ${T.muted}[${session.account.source}]${T.reset}`,
           `    ${T.muted}Model:${T.reset}    ${T.text}${session.model}${T.reset} ${effortBorderColor(session.effort)}(${session.effort})${T.reset}`,
           `    ${T.muted}Mode:${T.reset}     ${T.text}${session.mode}${T.reset} · ${T.muted}thoughts:${T.reset} ${session.showThinking ? "on" : "off"} · ${T.muted}tools:${T.reset} ${state.expandTools ? "expanded" : "compact"}`,
+          `    ${T.muted}MCPs:${T.reset}     ${T.text}${mcpEnabled}/${mcpList.length}${T.reset} enabled  ${T.border}·${T.reset}  ${T.muted}Skills:${T.reset} ${T.text}${skillEnabled}/${skillList.length}${T.reset} enabled`,
           `    ${T.muted}Context:${T.reset}  ${Math.floor(session.history.length / 2)} turn(s) · ~${ctxPct}% of 190k guardrail`,
           "",
         ]);
@@ -914,12 +1558,12 @@ export async function runGemTui({
   // Turn execution (agent streaming + tool cards + shell escape)
   // -------------------------------------------------------------------------
 
-  const runPromptTurn = async (promptText) => {
+  const runPromptTurn = async (promptText, options = {}) => {
     const trimmed = promptText.trim();
     if (!trimmed) return;
 
     // `!` and `!!` shell escape (Pi-style!)
-    if (trimmed.startsWith("!")) {
+    if (!options.skipUserBubble && trimmed.startsWith("!")) {
       const localOnly = trimmed.startsWith("!!");
       const cmd = trimmed.slice(localOnly ? 2 : 1).trim();
       if (!cmd) return;
@@ -944,6 +1588,7 @@ export async function runGemTui({
             text: `Ran shell command \`${cmd}\`:\n\`\`\`\n${res.output.slice(0, 12_000)}\n\`\`\``,
           });
           if (session.history.length > 40) session.history = session.history.slice(-40);
+          persistSession?.(session);
           recomputeHistoryStats();
         }
       } finally {
@@ -953,12 +1598,14 @@ export async function runGemTui({
       return;
     }
 
-    if (trimmed.startsWith("/")) {
+    if (!options.skipUserBubble && trimmed.startsWith("/")) {
       await handleSlashCommand(trimmed);
       return;
     }
 
-    commitBlock(renderUserMessageBlock(trimmed, getCols()));
+    if (!options.skipUserBubble) {
+      commitBlock(renderUserMessageBlock(trimmed, getCols()));
+    }
     const ctrl = new AbortController();
     activeAbort = ctrl;
     state.liveStreamThoughts = "";
@@ -1508,6 +2155,7 @@ export async function runGemTui({
     if (closed) return;
     closed = true;
     if (activeAbort) activeAbort.abort();
+    mcpHub?.close();
     if (spinnerTimer) clearInterval(spinnerTimer);
     if (noticeTimer) clearTimeout(noticeTimer);
     stdin.off("data", onData);
@@ -1549,6 +2197,8 @@ export async function runGemTui({
     mode: session.mode,
     account: session.account,
     modelsCount: models.length,
+    mcpCount: mcpHub ? mcpHub.listEnabledServers().length : 0,
+    skillsCount: getSkills().filter((s) => s.enabled).length,
     cwd,
     gitBranch: state.gitBranch,
     width: getCols(),

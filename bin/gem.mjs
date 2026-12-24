@@ -31,10 +31,30 @@ import {
   LOCAL_TOOL_DEFINITIONS,
 } from "../src/local-tools.mjs";
 import {
+  GemMcpHub,
+  loadGemMcpConfig,
+  MCP_BRIDGE_TOOL_DEFINITIONS,
+  removeGemMcpServer,
+  saveGemMcpServer,
+} from "../src/mcp-client.mjs";
+import {
   fetchGeminiWebUsage,
   listGeminiWebConversations,
   syncGeminiSessionState,
 } from "../src/protocol.mjs";
+import {
+  cloneSessionRecord,
+  createSessionRecord,
+  exportSessionMarkdown,
+  listSessionRecords,
+  loadSessionRecord,
+  saveSessionRecord,
+} from "../src/sessions.mjs";
+import {
+  buildSkillInvocationPrompt,
+  formatSkillsForPrompt,
+  loadGemSkills,
+} from "../src/skills.mjs";
 import {
   buildToolSystemInstruction,
   compactTextMiddle,
@@ -51,7 +71,7 @@ const PASEO_HOME = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
 const ANTIGRAVITLY_DATA = join(PASEO_HOME, "plugin-data", "antigravitly");
 const PASEO_GW_CFG = join(ANTIGRAVITLY_DATA, "gateway", "gateway_config.json");
 const PASEO_GW_KEY = join(ANTIGRAVITLY_DATA, "gateway", "api-key");
-const MAX_TOOL_ROUNDS = 12;
+const MAX_TOOL_ROUNDS = 40;
 
 const USE_COLOR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
 const c = {
@@ -72,6 +92,8 @@ const KNOWN_SUBCOMMANDS = new Set([
   "accounts",
   "models",
   "usage",
+  "mcp",
+  "skills",
   "chat",
   "gateway",
   "list",
@@ -93,6 +115,8 @@ Usage:
   gem accounts [--default <label|email>]     List or set default Google account
   gem models                                 List available Gemini models
   gem usage [--json]                         Show live 5-hour and weekly Gemini quota limits
+  gem mcp [list|add <name> <url|cmd...>|remove <name>]
+  gem skills [list]                          List discovered Agent Skills
   gem chat [-m <model>] [-e <effort>] <prompt>
   gem gateway [--port 18081] [--key <api-key>]
   gem list                                   List recent Gemini Web conversations
@@ -104,7 +128,11 @@ Options:
       --mode <ask|auto|chat>                 Tool permission mode: ask (default), auto, or chat (no tools)
       --yolo, --dangerously-skip-permissions Auto-approve all local file & shell tool calls
       --no-tools                             Disable local tools (plain chat mode)
+      --no-mcp                               Disable MCP servers for this run
+      --no-skills                            Disable Agent Skills for this run
       --no-thinking                          Hide reasoning summaries
+  -c, --continue                             Resume most recent saved session in this directory
+      --resume [session-id]                  Resume a saved session by ID (or latest)
       --account <label|email>                Select a specific connected Google account
   -p, --print                                Non-interactive print mode (also reads piped stdin)
   -i, --prompt-interactive                   Run an initial prompt and stay in interactive mode
@@ -114,7 +142,8 @@ Options:
 
 Interactive slash commands & shortcuts (live autocomplete on / and @):
   /model [name] (Ctrl+L)   /thinking <low|med|high> (Shift+Tab)   /mode <ask|auto|chat>
-  /account [name]   /usage   /new   /copy (Ctrl+X)   /thoughts (Ctrl+T)   /hotkeys   /exit
+  /mcp   /skills   /skill:<name> [args]   /compact   /resume   /fork   /clone   /name
+  /session   /export [path]   /settings   /reload   /account   /usage   /new   /copy   /exit
   !<cmd> run shell + attach output   !!<cmd> run shell locally   @<file> fuzzy file picker`);
 }
 
@@ -689,7 +718,13 @@ async function executeAgentTurn(session, userPrompt, opts) {
     onToolDone,
   } = opts;
   const toolsEnabled = mode === "ask" || mode === "auto";
-  const allowedToolNames = new Set(LOCAL_TOOL_DEFINITIONS.map((t) => t.name));
+  const activeMcps = session.mcpHub ? session.mcpHub.listEnabledServers() : [];
+  const toolDefs = toolsEnabled
+    ? activeMcps.length > 0
+      ? [...LOCAL_TOOL_DEFINITIONS, ...MCP_BRIDGE_TOOL_DEFINITIONS]
+      : LOCAL_TOOL_DEFINITIONS
+    : [];
+  const allowedToolNames = new Set(toolDefs.map((t) => t.name));
   const maxRounds = toolsEnabled ? MAX_TOOL_ROUNDS : 1;
   const turnToolSteps = [];
   let finalText = "";
@@ -717,8 +752,12 @@ async function executeAgentTurn(session, userPrompt, opts) {
 
     const pinnedPrefix = [];
     if (nonce) {
-      pinnedPrefix.push(buildToolSystemInstruction(LOCAL_TOOL_DEFINITIONS, nonce, undefined, { cwd }));
+      pinnedPrefix.push(buildToolSystemInstruction(toolDefs, nonce, undefined, { cwd }));
+      const mcpSummary = session.mcpHub ? session.mcpHub.formatConnectedSummary() : "";
+      if (mcpSummary) pinnedPrefix.push(mcpSummary);
     }
+    const skillsPrompt = formatSkillsForPrompt(session.skills || []);
+    if (skillsPrompt) pinnedPrefix.push(skillsPrompt);
     const dynamicSections = [];
     const prior = buildPriorTranscript(Math.min(50_000, Math.max(0, 90_000 - userPrompt.length)));
     if (prior) dynamicSections.push(prior);
@@ -858,12 +897,18 @@ async function executeAgentTurn(session, userPrompt, opts) {
       const summary =
         tc.name === "run_command"
           ? String(argsObj.command || "")
-          : String(argsObj.path || argsObj.query || tc.argumentsJson.slice(0, 100));
+          : tc.name === "mcp_call_tool"
+            ? `${argsObj.server || "?"}.${argsObj.tool || "?"}`
+            : tc.name === "mcp_list_tools"
+              ? String(argsObj.server || "")
+              : String(argsObj.path || argsObj.query || tc.argumentsJson.slice(0, 100));
       if (!quiet) {
         process.stderr.write(`${c.cyan}▸ ${tc.name}${c.reset} ${c.dim}${summary}${c.reset}\n`);
       }
 
-      if (mode === "ask" && isMutatingLocalTool(tc.name)) {
+      const needsConfirm =
+        mode === "ask" && (isMutatingLocalTool(tc.name) || tc.name === "mcp_call_tool");
+      if (needsConfirm) {
         const decision = confirmTool ? await confirmTool(tc.name, summary) : "deny";
         if (decision === "always") {
           opts.mode = "auto";
@@ -882,7 +927,23 @@ async function executeAgentTurn(session, userPrompt, opts) {
 
       if (onToolStart) onToolStart({ name: tc.name, summary });
       const toolStartMs = Date.now();
-      const toolRes = await executeLocalTool(tc.name, argsObj, cwd, signal);
+      let toolRes;
+      if (tc.name === "mcp_list_tools" && session.mcpHub) {
+        toolRes = await session.mcpHub.listTools(String(argsObj.server || ""), signal);
+      } else if (tc.name === "mcp_call_tool" && session.mcpHub) {
+        const toolArgs =
+          argsObj.arguments && typeof argsObj.arguments === "object" && !Array.isArray(argsObj.arguments)
+            ? argsObj.arguments
+            : {};
+        toolRes = await session.mcpHub.callTool(
+          String(argsObj.server || ""),
+          String(argsObj.tool || ""),
+          toolArgs,
+          signal,
+        );
+      } else {
+        toolRes = await executeLocalTool(tc.name, argsObj, cwd, signal);
+      }
       const durationMs = Date.now() - toolStartMs;
       if (onToolDone) {
         onToolDone({ name: tc.name, summary, ok: toolRes.ok, output: toolRes.output, durationMs });
@@ -899,9 +960,70 @@ async function executeAgentTurn(session, userPrompt, opts) {
 
   session.history.push({ role: "user", text: userPrompt });
   if (finalText) session.history.push({ role: "assistant", text: finalText });
-  if (session.history.length > 40) session.history = session.history.slice(-40);
+  if (session.history.length > 60) session.history = session.history.slice(-60);
+  if (session.id && !opts.ephemeral) {
+    try {
+      saveSessionRecord(GEM_HOME, {
+        id: session.id,
+        name: session.name || "",
+        cwd,
+        model: session.model,
+        effort: session.effort,
+        mode: session.mode,
+        accountEmail: session.account?.email || "",
+        createdAt: session.createdAt,
+        history: session.history,
+      });
+    } catch {
+      // Best-effort session persistence.
+    }
+  }
 
   return { text: finalText, thoughts: allThoughts, modelDisplay: lastModelDisplay };
+}
+
+async function compactSessionWithGemini(session, instructions = "") {
+  const transcript = session.history
+    .map((m) => `${m.role === "user" ? "User" : "Assistant"}:\n${m.text}`)
+    .join("\n\n");
+  const focus = instructions?.trim()
+    ? `\nSpecial focus requested by user: ${instructions.trim()}`
+    : "";
+  const prompt = fitSectionsWithinLimit(
+    [
+      "Summarize the conversation below into a crisp, dense handoff briefing preserving all technical facts, exact file paths, decisions, commands, errors, and open next steps. Do not invent anything." +
+        focus,
+      transcript,
+    ],
+    GEM_MAX_PROMPT_CHARS,
+    1,
+  );
+  const run = () =>
+    streamGemTurn({
+      prompt,
+      state: session.account.state,
+      cookie: session.account.cookie,
+      modelId: session.model,
+      effort: "low",
+      featureMode: "chat",
+      autoDelete: true,
+      awaitDelete: false,
+    });
+  let res;
+  try {
+    res = await run();
+  } catch (err) {
+    if (err?.code === "SESSION_EXPIRED") {
+      const recovered = await recoverAccountSession(session.account);
+      if (!recovered) throw err;
+      res = await run();
+    } else {
+      throw err;
+    }
+  }
+  const summary = String(res?.text || "").trim();
+  if (!summary) throw new Error("Gemini returned an empty compaction summary.");
+  return summary;
 }
 
 async function runInteractiveRepl(session, initialPrompt = "") {
@@ -953,19 +1075,47 @@ async function runInteractiveRepl(session, initialPrompt = "") {
   });
 
   const handleSlash = async (line) => {
-    const [cmd, ...rest] = line.slice(1).trim().split(/\s+/);
+    const [rawCmd, ...rest] = line.slice(1).trim().split(/\s+/);
+    const cmd = (rawCmd || "").toLowerCase();
     const arg = rest.join(" ").trim();
-    switch ((cmd || "").toLowerCase()) {
+    if (cmd.startsWith("skill:")) {
+      const skillName = rawCmd.slice(6).trim();
+      const matched = (session.skills || []).find((s) => s.name.toLowerCase() === skillName.toLowerCase());
+      if (!matched) {
+        console.log(`${c.yellow}Skill "${skillName}" not found.${c.reset}`);
+        return true;
+      }
+      const prompt = buildSkillInvocationPrompt(matched, arg);
+      await executeAgentTurn(session, prompt, {
+        cwd,
+        mode: session.mode,
+        showThinking: session.showThinking,
+        quiet: false,
+        awaitDelete: false,
+        confirmTool: askConfirm,
+      });
+      return true;
+    }
+    switch (cmd) {
       case "help":
       case "h":
         console.log(`${c.bold}Slash commands:${c.reset}
   /model [name]           Show or switch model (${resolveModelList(session.account).map((m) => m.id).join(", ")})
-  /effort <low|med|high>  Set thinking effort (current: ${session.effort})
+  /thinking <low|med|hi>  Set thinking effort (current: ${session.effort})
   /mode <ask|auto|chat>   Set tool permission mode (current: ${session.mode})
-  /thinking [on|off]      Toggle thinking output (current: ${session.showThinking ? "on" : "off"})
+  /mcp [list|tools|reconnect] Manage MCP servers
+  /skills                 List available skills (invoke via /skill:<name> [args])
+  /compact [focus]        Summarize conversation history
+  /resume [id]            List or resume a saved session
+  /clone                  Clone current session to a new ID
+  /name [title]           Set or show session name
+  /session                Show session, MCP, skill & context info
+  /export [path]          Export session to .md or .json
+  /reload                 Reload MCPs & skills
+  /thoughts [on|off]      Toggle thinking output (current: ${session.showThinking ? "on" : "off"})
   /account [name|email]   List or switch connected Google account
   /usage                  Show live Gemini 5h & weekly quota limits
-  /clear                  Clear conversation history
+  /new / /clear           Start a fresh conversation
   /exit                   Quit gem`);
         return true;
 
@@ -975,10 +1125,129 @@ async function runInteractiveRepl(session, initialPrompt = "") {
         rl.close();
         return true;
 
-      case "clear":
+      case "new":
+      case "clear": {
+        const fresh = createSessionRecord({ cwd, model: session.model, effort: session.effort, mode: session.mode, accountEmail: session.account?.email || "" });
+        session.id = fresh.id;
+        session.name = "";
+        session.createdAt = fresh.createdAt;
         session.history = [];
-        console.log(`${c.dim}Conversation history cleared.${c.reset}`);
+        console.log(`${c.dim}Started fresh conversation.${c.reset}`);
         return true;
+      }
+
+      case "mcp": {
+        if (!session.mcpHub) {
+          console.log(`${c.yellow}MCP disabled.${c.reset}`);
+          return true;
+        }
+        const [sub = "list", ...subRest] = arg ? arg.split(/\s+/) : ["list"];
+        const target = subRest.join(" ").trim();
+        if (sub === "tools" && target) {
+          const r = await session.mcpHub.listTools(target);
+          console.log(r.output);
+        } else if (sub === "reconnect") {
+          const res = await session.mcpHub.reconnect(target || undefined);
+          for (const item of res) {
+            console.log(`  ${item.ok ? `${c.green}✓${c.reset}` : `${c.red}✗${c.reset}`} ${item.name} ${item.ok ? `(${item.toolCount} tools)` : item.error}`);
+          }
+        } else {
+          for (const s of session.mcpHub.listServers()) {
+            console.log(`  ${s.enabled ? `${c.green}●${c.reset}` : `${c.dim}○${c.reset}`} ${c.bold}${s.name}${c.reset} (${s.transport}) ${c.dim}${s.description || s.target}${c.reset}`);
+          }
+        }
+        return true;
+      }
+
+      case "skills":
+      case "skill": {
+        for (const s of session.skills || []) {
+          console.log(`  ${s.enabled ? `${c.green}●${c.reset}` : `${c.dim}○${c.reset}`} ${c.bold}${s.name}${c.reset} ${c.dim}${s.description || s.relPath}${c.reset}`);
+        }
+        return true;
+      }
+
+      case "compact": {
+        if (session.history.length < 2) {
+          console.log(`${c.dim}Nothing to compact yet.${c.reset}`);
+          return true;
+        }
+        const summary = await compactSessionWithGemini(session, arg);
+        session.history = [
+          { role: "user", text: "[Conversation compacted — prior session summary]" },
+          { role: "assistant", text: summary },
+        ];
+        saveSessionRecord(GEM_HOME, { ...session, cwd, accountEmail: session.account?.email || "" });
+        console.log(`${c.green}Compacted conversation:${c.reset}\n${summary}`);
+        return true;
+      }
+
+      case "resume": {
+        if (!arg) {
+          for (const s of listSessionRecords(GEM_HOME, { cwd, limit: 15 })) {
+            console.log(`  ${c.bold}${s.id}${c.reset}  ${s.name || s.preview}  ${c.dim}(${s.turns} turns)${c.reset}`);
+          }
+          return true;
+        }
+        const loaded = loadSessionRecord(GEM_HOME, arg);
+        if (!loaded) {
+          console.log(`${c.yellow}Session "${arg}" not found.${c.reset}`);
+          return true;
+        }
+        session.id = loaded.id;
+        session.name = loaded.name || "";
+        session.history = loaded.history;
+        console.log(`Resumed session ${c.bold}${session.name || session.id}${c.reset}`);
+        return true;
+      }
+
+      case "clone": {
+        const cloned = cloneSessionRecord({ ...session, cwd, accountEmail: session.account?.email || "" });
+        session.id = cloned.id;
+        session.name = cloned.name;
+        saveSessionRecord(GEM_HOME, cloned);
+        console.log(`Cloned to session ${c.bold}${session.id}${c.reset}`);
+        return true;
+      }
+
+      case "name": {
+        if (!arg) console.log(`Session: ${session.name || session.id}`);
+        else {
+          session.name = arg;
+          saveSessionRecord(GEM_HOME, { ...session, cwd, accountEmail: session.account?.email || "" });
+          console.log(`Renamed session to ${c.bold}${arg}${c.reset}`);
+        }
+        return true;
+      }
+
+      case "session":
+      case "status": {
+        const mcps = session.mcpHub ? session.mcpHub.listEnabledServers().length : 0;
+        const sks = (session.skills || []).filter((s) => s.enabled).length;
+        console.log(`Session ${session.id}${session.name ? ` (${session.name})` : ""} · ${session.model} (${session.effort}) · ${Math.floor(session.history.length / 2)} turns · ${mcps} MCPs · ${sks} skills`);
+        return true;
+      }
+
+      case "export": {
+        const outPath = join(cwd, arg || `gem-session-${session.id}.md`);
+        const content = outPath.endsWith(".json")
+          ? `${JSON.stringify({ ...session, cwd }, null, 2)}\n`
+          : exportSessionMarkdown({ ...session, cwd });
+        writeFileSync(outPath, content, "utf8");
+        console.log(`Exported to ${outPath}`);
+        return true;
+      }
+
+      case "reload": {
+        const cfg = readGemConfig();
+        if (session.mcpHub) {
+          const loadedMcp = loadGemMcpConfig({ gemHome: GEM_HOME, paseoHome: PASEO_HOME, cwd, disabledMcps: cfg.disabledMcps });
+          session.mcpHub.replaceServers(loadedMcp.servers);
+        }
+        session.skills = loadGemSkills({ gemHome: GEM_HOME, paseoHome: PASEO_HOME, cwd, disabledSkills: cfg.disabledSkills }).skills;
+        console.log(`Reloaded MCPs and skills.`);
+        return true;
+      }
 
       case "model":
       case "m": {
@@ -999,6 +1268,7 @@ async function runInteractiveRepl(session, initialPrompt = "") {
         return true;
       }
 
+      case "thinking":
       case "effort":
       case "e": {
         if (!arg) {
@@ -1030,7 +1300,7 @@ async function runInteractiveRepl(session, initialPrompt = "") {
         return true;
       }
 
-      case "thinking": {
+      case "thoughts": {
         if (!arg) session.showThinking = !session.showThinking;
         else session.showThinking = arg.toLowerCase() !== "off" && arg.toLowerCase() !== "false";
         console.log(`Thinking display: ${c.bold}${session.showThinking ? "on" : "off"}${c.reset}`);
@@ -1290,6 +1560,73 @@ if (subcommand === "usage") {
   }
 }
 
+if (subcommand === "mcp") {
+  const subArgs = rawArgs.slice(1);
+  const action = (subArgs[0] || "list").toLowerCase();
+  const cfg = readGemConfig();
+  if (action === "list" || action === "ls") {
+    const loaded = loadGemMcpConfig({ gemHome: GEM_HOME, paseoHome: PASEO_HOME, cwd: process.cwd(), disabledMcps: cfg.disabledMcps });
+    const servers = [...loaded.servers.values()];
+    if (subArgs.includes("--json")) {
+      console.log(JSON.stringify({ sources: loaded.sources, servers }, null, 2));
+      process.exit(0);
+    }
+    if (servers.length === 0) {
+      console.log("No MCP servers configured. Add one with: gem mcp add <name> <url-or-command> [args...]");
+      process.exit(0);
+    }
+    for (const s of servers) {
+      console.log(`${s.enabled ? "on " : "off"}\t${s.name}\t${s.transport}\t${s.description || s.target}`);
+    }
+    process.exit(0);
+  }
+  if (action === "add") {
+    const name = subArgs[1];
+    const target = subArgs[2];
+    const restArgs = subArgs.slice(3);
+    if (!name || !target) {
+      console.error("Usage: gem mcp add <name> <https://url | command> [args...]");
+      process.exit(2);
+    }
+    const entry = /^https?:\/\//i.test(target)
+      ? { type: "http", url: target }
+      : { type: "stdio", command: target, ...(restArgs.length > 0 ? { args: restArgs } : {}) };
+    const savedPath = saveGemMcpServer(GEM_HOME, name, entry);
+    console.log(`Saved MCP server "${name}" to ${savedPath}`);
+    process.exit(0);
+  }
+  if (action === "remove" || action === "rm" || action === "delete") {
+    const name = subArgs[1];
+    if (!name) {
+      console.error("Usage: gem mcp remove <name>");
+      process.exit(2);
+    }
+    const ok = removeGemMcpServer(GEM_HOME, name);
+    console.log(ok ? `Removed MCP server "${name}" from ${join(GEM_HOME, "mcp.json")}` : `MCP server "${name}" not found in ${join(GEM_HOME, "mcp.json")}`);
+    process.exit(ok ? 0 : 1);
+  }
+  console.error(`Unknown mcp subcommand "${action}". Use: list, add, remove`);
+  process.exit(2);
+}
+
+if (subcommand === "skills") {
+  const subArgs = rawArgs.slice(1);
+  const cfg = readGemConfig();
+  const loaded = loadGemSkills({ gemHome: GEM_HOME, paseoHome: PASEO_HOME, cwd: process.cwd(), disabledSkills: cfg.disabledSkills });
+  if (subArgs.includes("--json")) {
+    console.log(JSON.stringify(loaded, null, 2));
+    process.exit(0);
+  }
+  if (loaded.skills.length === 0) {
+    console.log(`No skills found in ${loaded.skillsDir} or ~/.agents/skills.`);
+    process.exit(0);
+  }
+  for (const s of loaded.skills) {
+    console.log(`${s.enabled ? "on " : "off"}\t${s.name}\t${s.source}\t${s.description || s.relPath}`);
+  }
+  process.exit(0);
+}
+
 if (subcommand === "list") {
   const acc = resolveActiveAccount(getSubFlag(rawArgs.slice(1), "--account", ""));
   if (!acc) {
@@ -1328,11 +1665,16 @@ if (subcommand === "gateway") {
 }
 
 // Parse shared options for `gem`, `gem -p ...`, and `gem chat ...`.
+const savedCfg = readGemConfig();
 const parseList = subcommand === "chat" ? rawArgs.slice(1) : rawArgs;
 let model = "";
-let effort = "high";
-let mode = subcommand === "chat" ? "chat" : "ask";
-let showThinking = true;
+let effort = normalizeEffort(savedCfg.defaultEffort, "high");
+let mode = subcommand === "chat" ? "chat" : (["ask", "auto", "chat"].includes(savedCfg.defaultMode) ? savedCfg.defaultMode : "ask");
+let showThinking = savedCfg.showThinking !== false;
+let expandTools = Boolean(savedCfg.expandTools);
+let enableMcp = true;
+let enableSkills = true;
+let resumeTarget = null;
 let printMode = subcommand === "chat";
 let forceInteractive = false;
 let accountSelector = "";
@@ -1352,8 +1694,21 @@ for (let i = 0; i < parseList.length; i++) {
     mode = "auto";
   } else if (tok === "--no-tools") {
     mode = "chat";
+  } else if (tok === "--no-mcp") {
+    enableMcp = false;
+  } else if (tok === "--no-skills") {
+    enableSkills = false;
   } else if (tok === "--no-thinking") {
     showThinking = false;
+  } else if (tok === "-c" || tok === "--continue") {
+    resumeTarget = "__latest_cwd__";
+  } else if (tok === "--resume") {
+    const next = parseList[i + 1];
+    if (next && !next.startsWith("-")) {
+      resumeTarget = parseList[++i];
+    } else {
+      resumeTarget = "__latest__";
+    }
   } else if (tok === "-p" || tok === "--print") {
     printMode = true;
   } else if (tok === "-i" || tok === "--prompt-interactive") {
@@ -1395,17 +1750,128 @@ if (!account) {
 }
 
 const availableModels = resolveModelList(account);
+const savedModelMatch =
+  typeof savedCfg.defaultModel === "string" &&
+  availableModels.find((m) => m.id === savedCfg.defaultModel);
 const defaultModel =
-  availableModels.find((m) => m.id === "gemini-neon") ?? availableModels[0];
+  savedModelMatch ?? availableModels.find((m) => m.id === "gemini-neon") ?? availableModels[0];
 const resolvedModel = model || defaultModel?.id || "gemini-neon";
 
-const session = {
-  account,
+const cwd = process.cwd();
+const loadedMcp = enableMcp
+  ? loadGemMcpConfig({ gemHome: GEM_HOME, paseoHome: PASEO_HOME, cwd, disabledMcps: savedCfg.disabledMcps })
+  : null;
+const mcpHub = loadedMcp ? new GemMcpHub(loadedMcp.servers) : null;
+let loadedSkills = enableSkills
+  ? loadGemSkills({ gemHome: GEM_HOME, paseoHome: PASEO_HOME, cwd, disabledSkills: savedCfg.disabledSkills }).skills
+  : [];
+
+let baseSession = createSessionRecord({
+  cwd,
   model: resolvedModel,
   effort,
   mode,
+  accountEmail: account.email,
+});
+
+if (resumeTarget) {
+  let loadedRec = null;
+  if (resumeTarget === "__latest_cwd__" || resumeTarget === "__latest__") {
+    const allSaved = listSessionRecords(GEM_HOME, { cwd, limit: 30 });
+    const pick =
+      resumeTarget === "__latest_cwd__"
+        ? allSaved.find((s) => s.sameCwd) ?? allSaved[0]
+        : allSaved[0];
+    if (pick) loadedRec = loadSessionRecord(GEM_HOME, pick.id);
+  } else {
+    loadedRec = loadSessionRecord(GEM_HOME, resumeTarget);
+  }
+  if (loadedRec) {
+    baseSession = loadedRec;
+  }
+}
+
+const session = {
+  id: baseSession.id,
+  name: baseSession.name || "",
+  createdAt: baseSession.createdAt,
+  account,
+  model: model || baseSession.model || resolvedModel,
+  effort,
+  mode,
   showThinking,
-  history: [],
+  expandTools,
+  mcpHub,
+  skills: loadedSkills,
+  history: Array.isArray(baseSession.history) ? baseSession.history : [],
+};
+
+const reloadResources = () => {
+  const latestCfg = readGemConfig();
+  let mcpCount = 0;
+  if (mcpHub) {
+    const freshMcp = loadGemMcpConfig({
+      gemHome: GEM_HOME,
+      paseoHome: PASEO_HOME,
+      cwd,
+      disabledMcps: latestCfg.disabledMcps,
+    });
+    mcpHub.replaceServers(freshMcp.servers);
+    mcpCount = mcpHub.listEnabledServers().length;
+  }
+  if (enableSkills) {
+    loadedSkills = loadGemSkills({
+      gemHome: GEM_HOME,
+      paseoHome: PASEO_HOME,
+      cwd,
+      disabledSkills: latestCfg.disabledSkills,
+    }).skills;
+    session.skills = loadedSkills;
+  }
+  const skillCount = loadedSkills.filter((s) => s.enabled).length;
+  return `Reloaded ${mcpCount} MCP server(s) and ${skillCount} skill(s)`;
+};
+
+const toggleMcpEnabled = (name, enabled) => {
+  if (!mcpHub) return false;
+  const ok = mcpHub.setEnabled(name, enabled);
+  if (!ok) return false;
+  const latestCfg = readGemConfig();
+  const disabled = new Set(Array.isArray(latestCfg.disabledMcps) ? latestCfg.disabledMcps : []);
+  if (enabled) disabled.delete(name);
+  else disabled.add(name);
+  writeGemConfig({ disabledMcps: [...disabled] });
+  return true;
+};
+
+const toggleSkillEnabled = (name, enabled) => {
+  const target = loadedSkills.find((s) => s.name === name);
+  if (!target) return false;
+  target.enabled = Boolean(enabled);
+  const latestCfg = readGemConfig();
+  const disabled = new Set(Array.isArray(latestCfg.disabledSkills) ? latestCfg.disabledSkills : []);
+  if (enabled) disabled.delete(name);
+  else disabled.add(name);
+  writeGemConfig({ disabledSkills: [...disabled] });
+  return true;
+};
+
+const persistSession = (s) => {
+  try {
+    saveSessionRecord(GEM_HOME, {
+      id: s.id,
+      name: s.name || "",
+      cwd,
+      model: s.model,
+      effort: s.effort,
+      mode: s.mode,
+      accountEmail: s.account?.email || "",
+      createdAt: s.createdAt,
+      history: s.history,
+    });
+  } catch {
+    // Ignore persistence failures.
+  }
 };
 
 let initialPrompt = promptParts.join(" ").trim();
@@ -1417,15 +1883,17 @@ if (!initialPrompt && !process.stdin.isTTY) {
 if (printMode || (!forceInteractive && !process.stdin.isTTY)) {
   if (!initialPrompt) {
     console.error("Usage: gem -p [-m model] [-e low|medium|high] <prompt>");
+    mcpHub?.close();
     process.exit(2);
   }
   try {
     const res = await executeAgentTurn(session, initialPrompt, {
-      cwd: process.cwd(),
+      cwd,
       mode: session.mode,
       showThinking: outputFormat === "json" ? false : session.showThinking,
       quiet: outputFormat === "json",
       awaitDelete: true,
+      ephemeral: true,
     });
     if (outputFormat === "json") {
       console.log(
@@ -1442,8 +1910,10 @@ if (printMode || (!forceInteractive && !process.stdin.isTTY)) {
         ),
       );
     }
+    mcpHub?.close();
     process.exit(0);
   } catch (err) {
+    mcpHub?.close();
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
   }
@@ -1454,7 +1924,7 @@ if (process.stdin.isTTY && process.stdout.isTTY) {
   await runGemTui({
     version: GEM_VERSION,
     session,
-    cwd: process.cwd(),
+    cwd,
     initialPrompt,
     resolveModelList,
     listAllAccounts,
@@ -1472,7 +1942,18 @@ if (process.stdin.isTTY && process.stdout.isTTY) {
     fetchUsage: fetchUsageForAccount,
     runSelfUpdate: async () => (await runSelfUpdate({ silent: true })).message,
     executeTurn: executeAgentTurn,
+    mcpHub,
+    getSkills: () => loadedSkills,
+    reloadResources,
+    toggleMcpEnabled,
+    toggleSkillEnabled,
+    persistSession,
+    listSavedSessions: () => listSessionRecords(GEM_HOME, { cwd, limit: 50 }),
+    loadSavedSession: (id) => loadSessionRecord(GEM_HOME, id),
+    savePreferences: (patch) => writeGemConfig(patch),
+    compactSession: compactSessionWithGemini,
   });
 } else {
   await runInteractiveRepl(session, initialPrompt);
+  mcpHub?.close();
 }

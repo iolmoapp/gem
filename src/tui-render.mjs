@@ -287,15 +287,33 @@ export function formatCwdShort(cwd) {
   return cwd;
 }
 
-export function renderWelcomeHeader({ version, model, effort, mode, account, modelsCount, cwd, gitBranch, width }) {
+export function renderWelcomeHeader({
+  version,
+  model,
+  effort,
+  mode,
+  account,
+  modelsCount,
+  mcpCount = 0,
+  skillsCount = 0,
+  cwd,
+  gitBranch,
+  width,
+}) {
   const w = Math.max(44, width);
   const logoLines = gemLogoLines();
   const titleLine =
     `${T.bold}${T.text}gem${T.reset} ${T.muted}v${version}${T.reset}` +
     `  ${T.border}·${T.reset}  ${T.text}${model}${T.reset} ${effortBorderColor(effort)}(${effort})${T.reset}`;
+  const extras = [
+    `${modelsCount} model${modelsCount === 1 ? "" : "s"}`,
+    `mode:${mode}`,
+    ...(mcpCount > 0 ? [`${mcpCount} MCP${mcpCount === 1 ? "" : "s"}`] : []),
+    ...(skillsCount > 0 ? [`${skillsCount} skill${skillsCount === 1 ? "" : "s"}`] : []),
+  ].join(" · ");
   const accountLine =
     `${T.subtle}${account.label}${T.reset} ${T.muted}(${account.email})${T.reset}` +
-    `  ${T.border}·${T.reset}  ${T.muted}${modelsCount} model${modelsCount === 1 ? "" : "s"} · mode:${mode}${T.reset}`;
+    `  ${T.border}·${T.reset}  ${T.muted}${extras}${T.reset}`;
   const cwdLine = `${T.muted}${formatCwdShort(cwd)}${gitBranch ? ` (${gitBranch})` : ""}${T.reset}`;
   const hintsLine = [
     `${T.subtle}/${T.muted} commands`,
@@ -330,6 +348,17 @@ export const SLASH_COMMANDS = [
   { name: "model", aliases: ["m"], args: "[name]", description: "Select Gemini model (Ctrl+L)", opensPicker: "model" },
   { name: "thinking", aliases: ["effort", "e"], args: "[low|medium|high]", description: "Set thinking effort (Shift+Tab)", opensPicker: "thinking" },
   { name: "mode", aliases: [], args: "[ask|auto|chat]", description: "Set tool permission mode", opensPicker: "mode" },
+  { name: "mcp", aliases: [], args: "[tools|enable|disable|reconnect]", description: "Manage MCP servers & inspect tools", opensPicker: "mcp" },
+  { name: "skills", aliases: ["skill"], args: "[reload|enable|disable]", description: "Browse, toggle, or invoke skills (/skill:<name>)", opensPicker: "skills" },
+  { name: "settings", aliases: [], args: "", description: "Interactive CLI preferences menu", opensPicker: "settings" },
+  { name: "compact", aliases: [], args: "[instructions]", description: "Summarize conversation to free context window" },
+  { name: "resume", aliases: [], args: "[id]", description: "Resume a previous saved session", opensPicker: "resume" },
+  { name: "fork", aliases: [], args: "", description: "Fork conversation from an earlier user message", opensPicker: "fork" },
+  { name: "clone", aliases: [], args: "", description: "Duplicate current session into a new session" },
+  { name: "name", aliases: [], args: "[title]", description: "Set or show current session name" },
+  { name: "session", aliases: [], args: "", description: "Show session info, MCPs, skills & context stats" },
+  { name: "export", aliases: [], args: "[path]", description: "Export session to Markdown (.md) or JSON (.json)" },
+  { name: "reload", aliases: [], args: "", description: "Reload MCP servers, skills, config & accounts" },
   { name: "account", aliases: ["accounts"], args: "[name|email]", description: "Switch connected Google account", opensPicker: "account" },
   { name: "login", aliases: [], args: "[browser]", description: "Sign in to Gemini from browser profile" },
   { name: "logout", aliases: [], args: "", description: "Clear saved local ~/.gem credentials" },
@@ -344,20 +373,41 @@ export const SLASH_COMMANDS = [
   { name: "exit", aliases: ["quit", "q"], args: "", description: "Quit gem" },
 ];
 
-export function filterSlashCommands(query) {
+export function filterSlashCommands(query, skills = []) {
   const q = String(query || "").trim().toLowerCase().replace(/^\/+/, "");
-  if (!q) return SLASH_COMMANDS.slice();
+  const dynamicSkills = (skills || [])
+    .filter((s) => s.enabled !== false)
+    .map((s) => ({
+      name: `skill:${s.name}`,
+      aliases: [],
+      args: "[args]",
+      description: s.description ? `Skill: ${s.description}` : `Invoke skill ${s.name}`,
+      isSkill: true,
+      skillName: s.name,
+    }));
+
+  if (!q) {
+    return SLASH_COMMANDS.slice();
+  }
+
+  const pool = [...SLASH_COMMANDS, ...dynamicSkills];
   const scored = [];
-  for (const cmd of SLASH_COMMANDS) {
+  for (const cmd of pool) {
     const names = [cmd.name, ...(cmd.aliases || [])];
+    if (cmd.skillName) names.push(cmd.skillName);
     let score = -1;
     for (const n of names) {
-      if (n === q) score = Math.max(score, 100);
-      else if (n.startsWith(q)) score = Math.max(score, 80 - (n.length - q.length));
-      else if (n.includes(q)) score = Math.max(score, 50);
+      const nl = n.toLowerCase();
+      if (nl === q) score = Math.max(score, 100);
+      else if (nl.startsWith(q)) score = Math.max(score, 80 - Math.min(30, nl.length - q.length));
+      else if (nl.includes(q)) score = Math.max(score, 50);
     }
     if (score < 0 && cmd.description.toLowerCase().includes(q)) {
       score = 25;
+    }
+    // Slight preference for built-ins when query doesn't explicitly start with "skill:".
+    if (score >= 0 && cmd.isSkill && !q.startsWith("skill:")) {
+      score -= 10;
     }
     if (score >= 0) scored.push({ cmd, score });
   }
@@ -467,7 +517,7 @@ export function computeAutocomplete(text, cursor, ctx) {
   if (!text.includes("\n") && text.startsWith("/")) {
     const firstSpace = before.indexOf(" ");
     if (firstSpace === -1) {
-      const matches = filterSlashCommands(before.slice(1));
+      const matches = filterSlashCommands(before.slice(1), ctx.skills || []);
       if (matches.length === 0) return null;
       return {
         kind: "slash",
@@ -477,17 +527,17 @@ export function computeAutocomplete(text, cursor, ctx) {
           id: cmd.name,
           label: `/${cmd.name}${cmd.args ? ` ${cmd.args}` : ""}`,
           detail: cmd.description,
-          insertText: cmd.args ? `/${cmd.name} ` : `/${cmd.name}`,
+          insertText: cmd.args && !cmd.opensPicker ? `/${cmd.name} ` : `/${cmd.name}`,
           executeImmediately: !cmd.args || Boolean(cmd.opensPicker),
           cmdName: cmd.name,
         })),
       };
     }
 
-    // Argument autocomplete for `/model <arg>`, `/thinking <arg>`, `/mode <arg>`, `/account <arg>`
+    // Argument autocomplete for slash commands
     const cmdName = before.slice(1, firstSpace).toLowerCase();
-    const argQuery = before.slice(firstSpace + 1).trimStart().toLowerCase();
-    const argStart = firstSpace + 1;
+    const argRaw = before.slice(firstSpace + 1);
+    const argQuery = argRaw.trimStart().toLowerCase();
     let rawItems = [];
     if (cmdName === "model" || cmdName === "m") {
       rawItems = (ctx.models || []).map((m) => ({
@@ -516,6 +566,44 @@ export function computeAutocomplete(text, cursor, ctx) {
         detail: `${x.detail}${x.id === ctx.currentMode ? " • active" : ""}`,
         insertText: `/mode ${x.id}`,
       }));
+    } else if (cmdName === "mcp") {
+      const mcpServers = ctx.mcpServers || [];
+      const parts = argRaw.trimStart().split(/\s+/);
+      if (parts.length >= 2 && ["tools", "enable", "disable", "reconnect"].includes(parts[0].toLowerCase())) {
+        const sub = parts[0].toLowerCase();
+        const serverQ = parts.slice(1).join(" ").toLowerCase();
+        rawItems = mcpServers
+          .filter((s) => !serverQ || s.name.toLowerCase().includes(serverQ))
+          .map((s) => ({
+            id: `${sub}:${s.name}`,
+            label: `${sub} ${s.name}`,
+            detail: `${s.transport.toUpperCase()} · ${s.enabled ? "on" : "off"} · ${s.description || s.target}`,
+            insertText: `/mcp ${sub} ${s.name}`,
+          }));
+      } else {
+        rawItems = [
+          { id: "list", label: "list", detail: "List configured MCP servers & status", insertText: "/mcp list" },
+          { id: "reconnect", label: "reconnect", detail: "Reconnect all enabled MCP servers", insertText: "/mcp reconnect" },
+          ...mcpServers.map((s) => ({
+            id: `tools:${s.name}`,
+            label: `tools ${s.name}`,
+            detail: `List tools on ${s.name} (${s.enabled ? "on" : "off"})`,
+            insertText: `/mcp tools ${s.name}`,
+          })),
+        ];
+      }
+    } else if (cmdName === "skills" || cmdName === "skill") {
+      const skillsList = ctx.skills || [];
+      rawItems = [
+        { id: "reload", label: "reload", detail: "Rescan skills directories", insertText: "/skills reload" },
+        ...skillsList.map((s) => ({
+          id: s.name,
+          label: s.name,
+          detail: `${s.enabled ? "on" : "off"} · ${s.description || s.relPath}`,
+          insertText: `/skill:${s.name} `,
+          executeImmediately: false,
+        })),
+      ];
     } else if (cmdName === "account" || cmdName === "accounts") {
       rawItems = (ctx.accounts || []).map((a) => ({
         id: a.id,
@@ -543,7 +631,10 @@ export function computeAutocomplete(text, cursor, ctx) {
           kind: "slash-arg",
           replaceStart: 0,
           replaceEnd: cursor,
-          items: filtered.slice(0, 8).map((i) => ({ ...i, executeImmediately: true })),
+          items: filtered.slice(0, 8).map((i) => ({
+            executeImmediately: true,
+            ...i,
+          })),
         };
       }
     }
